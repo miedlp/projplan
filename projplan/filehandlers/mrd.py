@@ -3,53 +3,108 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-import re
-import pandas as pd
+"""Reader for requirement lists (market requirements documents, MRD) in CSV form."""
+
+from __future__ import annotations
 
 import pathlib as pl
+import re
 
-from projplan.filehandlers import MRDCSVColumnLabels
-from projplan.filehandlers import TasklistColumnLabels
-from projplan.filehandlers import TaskgroupColumnLabels
-from projplan.filehandlers import InputFileStandardLabels
+import pandas as pd
 
-def csvParse(*args, **kwargs) -> tuple[pd.DataFrame, pd.DataFrame]:
+from projplan.filehandlers.base import FileHandler, PlanningData
+from projplan.labels import (
+    ColumnLabelSpecifiers,
+    TaskgroupColumnLabels,
+    TasklistColumnLabels,
+    column_name,
+)
+
+NAME_COLUMN = "REQ"
+PRIORITY_COLUMN = "Priority"
+EFFORT_COLUMN_SUFFIX = "-Effort"
+IGNORED_COLUMNS = ("Project", "Deadline Q", "Deadline Y")
+
+
+class MrdCsv(FileHandler):
+    """Read a requirement list, one requirement per row.
+
+    Columns:
+
+    * ``REQ``        : name of the requirement,
+    * ``Priority``   : number, rows with the same priority form a task group named ``Priority <n>``
+      (ascending),
+    * ``<Pool>-Effort`` : effort in work days for the resource pool ``<Pool>``, any number of
+      these columns,
+    * ``Project``, ``Deadline Q``, ``Deadline Y`` : informational, not used for scheduling.
+
+    Empty efforts count as zero.
     """
-    Parameters
-    ----------
-    mrdCsvFilepath: Path to the MRD csv file
 
-    Return
-    ------
-    A tuple consisting of two dataframes: (Taskgroups, Tasklist)
-    """
-    mrdCsvFilepath = args[0]
-    if mrdCsvFilepath is None:
-        raise ValueError('MRD csv file path is not set')
+    @staticmethod
+    def data_file_ending() -> str:
+        return ".csv"
 
-    if type(mrdCsvFilepath) is str:
-        mrdCsvFilepath = pl.Path(mrdCsvFilepath)
+    @staticmethod
+    def read_planning_file(filepath: str | pl.Path) -> PlanningData:
+        """
+        Parameters
+        ----------
+        filepath: Path to the MRD csv file
 
-    if not mrdCsvFilepath.exists():
-        raise ValueError('MRD path is not valid')
+        Return
+        ------
+        A named tuple of two dataframes: (taskgroups, tasklist)
+        """
+        path = FileHandler.check_file(filepath)
+        mrd = pd.read_csv(path, skipinitialspace=True, skip_blank_lines=True)
+        mrd.columns = [str(column).strip() for column in mrd.columns]
+        for required in (NAME_COLUMN, PRIORITY_COLUMN):
+            if required not in mrd.columns:
+                raise ValueError(f"MRD file {str(path)!r} lacks the column {required!r}.")
+        effort_columns = {
+            column: re.sub(f"{re.escape(EFFORT_COLUMN_SUFFIX)}$", "", column)
+            for column in mrd.columns
+            if column.endswith(EFFORT_COLUMN_SUFFIX)
+        }
+        if not effort_columns:
+            raise ValueError(
+                f"MRD file {str(path)!r} has no '<Pool>{EFFORT_COLUMN_SUFFIX}' column."
+            )
 
-    mrdcsv = pd.read_csv(mrdCsvFilepath, sep='\s*,\s*', engine='python')
-    for column in mrdcsv.columns:
-        if InputFileStandardLabels.CONSTRAINTINDICATOR in column:
-            mrdcsv[column] = mrdcsv[column].fillna('NONE')
-        else:
-            mrdcsv[column] = mrdcsv[column].fillna(0.0)
+        mrd[PRIORITY_COLUMN] = (
+            pd.to_numeric(mrd[PRIORITY_COLUMN], errors="raise").fillna(0).astype(int)
+        )
+        for column in effort_columns:
+            mrd[column] = pd.to_numeric(mrd[column], errors="raise").fillna(0.0)
 
-    tasklist   = pd.DataFrame(columns=list(TasklistColumnLabels.allConstantDict().values()) + list(mrdcsv.columns[3:]))
-    taskgroups = pd.DataFrame(columns=TaskgroupColumnLabels.allConstantDict().values())
+        priorities = sorted(mrd[PRIORITY_COLUMN].unique())
+        group_index = {int(priority): idx for idx, priority in enumerate(priorities)}
+        taskgroups = pd.DataFrame(
+            {TaskgroupColumnLabels.GROUP_NAME: [f"Priority {priority}" for priority in priorities]}
+        )
 
-    for _, row in mrdcsv.iterrows():
-        if re.match('^\d.\d$', row[MRDCSVColumnLabels.TASKNUMBER]) is not None:
-            # This is a group line
-            taskgroups.loc[len(taskgroups.index)] = [row[MRDCSVColumnLabels.TASKNAME]]
-        elif re.match('^\d.\d.\d$', row[MRDCSVColumnLabels.TASKNUMBER]) is not None:
-            # This is a task line
-            tasklist.loc[len(tasklist.index)] = [taskgroups.index[-1], row[MRDCSVColumnLabels.TASKNAME], row[MRDCSVColumnLabels.TASKNUMBER]] + list(row.iloc[3:])
-    # TODO PMi To change the order of the tasks, a priority column could be added and used for sorting here.
-    return (taskgroups, tasklist)
-
+        counter: dict[int, int] = {}
+        rows = []
+        for _, row in mrd.iterrows():
+            priority = int(row[PRIORITY_COLUMN])
+            counter[priority] = counter.get(priority, 0) + 1
+            task = {
+                TasklistColumnLabels.TASK_GROUP_IDX: group_index[priority],
+                TasklistColumnLabels.TASK_NAME: row[NAME_COLUMN],
+                TasklistColumnLabels.TASK_NUMBER: f"{priority}.{counter[priority]}",
+            }
+            for effort_column, pool_name in effort_columns.items():
+                task[column_name(pool_name, ColumnLabelSpecifiers.EFFORT_INDICATOR)] = row[
+                    effort_column
+                ]
+                task[column_name(pool_name, ColumnLabelSpecifiers.CONSTRAINT_INDICATOR)] = ""
+                task[column_name(pool_name, ColumnLabelSpecifiers.DEADLINE_INDICATOR)] = ""
+            rows.append(task)
+        tasklist = pd.DataFrame(rows)
+        tasklist = tasklist.sort_values(
+            by=TasklistColumnLabels.TASK_GROUP_IDX, kind="stable"
+        ).reset_index(drop=True)
+        for pool_name in effort_columns.values():
+            taskgroups[column_name(pool_name, ColumnLabelSpecifiers.DEADLINE_INDICATOR)] = ""
+        return PlanningData(taskgroups, tasklist)

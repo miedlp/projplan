@@ -3,11 +3,11 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-from projplan import ConstantsGroup
+"""Readers that turn planning files into a task group table and a task list."""
 
-class SearchRegex(ConstantsGroup):
-    REGEX_TASKNUMBER      = r'^\d+.\d+.\d+$'
-    REGEX_TASKGROUPNUMBER = r'^\d+.\d+$'
+from projplan.filehandlers.base import FileHandler, PlanningData
+from projplan.filehandlers.gitlabcsv import GitlabCsv
+from projplan.filehandlers.mrd import MrdCsv
+from projplan.filehandlers.raw import CsvRaw
 
-__all__ = ("SearchRegex")
-
+__all__ = ("CsvRaw", "FileHandler", "GitlabCsv", "MrdCsv", "PlanningData")

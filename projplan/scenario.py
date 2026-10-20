@@ -3,54 +3,76 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-import os
+"""Roadmaps and scenarios: schedule tasks on resource pools along a timeline."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import cast
+
 import numpy as np
 import pandas as pd
-import pathlib as pl
-import math
-
 from matplotlib.colors import ListedColormap
 
-from projplan import TasklistColumnLabels, ColumnLabelSpecifiers
-
-from projplan.filehandlers.raw import CsvRaw as DefaultFileBackend
-
-from projplan.timehandling import Timeline
+from projplan.filehandlers import CsvRaw, FileHandler
+from projplan.labels import (
+    ColumnLabelSpecifiers,
+    TaskgroupColumnLabels,
+    TasklistColumnLabels,
+    column_name,
+    split_column_name,
+)
 from projplan.resources import ResourcePool
+from projplan.timehandling import Timeline
+
+logger = logging.getLogger(__name__)
+
+# Work or resources below this threshold are treated as zero to absorb rounding errors.
+ROUNDING_ERROR_MIN = 0.01
+WEEKEND_FIRST_WEEKDAY = 5  # Saturday
+
 
 class Roadmap(Timeline):
-    def __init__(self, *args, **kwargs) -> None:
-        """Initialize a scenario
+    """A named list of milestones (task groups) with deadlines, shown as one row in a plot."""
 
+    def __init__(
+        self,
+        name: str = "unknown-scenario",
+        *,
+        color: str = "#000000",
+        vert_lines: bool = True,
+        timeline_start: str | dt.date | pd.Timestamp = "1945-07-01",
+        timeline_end: str | dt.date | pd.Timestamp | None = None,
+    ) -> None:
+        """
         Parameters
         ----------
-        name                : Name of the focus area as string, defaults to unknown-scenario.
-        maxResources        : Resources available in FTEs either a constant or a list of tuples (startData, endDate, resource). None if no resources can be used for scheduling.
-        focusareas          : List of focus areas in the scenario, list of resource pools.
-        timelineStart       : Timeline start date as str or datetime.date, defaults to 1945-07-01.
-        timelineEnd         : Timeline end date as str or datetime.date, defaults to today plus five years.
-        planningFilePath    : Path to the planning file.
-        planningFileBackend         : Backend to be used to read the planning file, defaults to projplan.planningFileBackend.csvRaw
-        showUnusedResources : Whether unused resources are shown in the scenario or not, defaults to False
+        name           : Name of the roadmap, defaults to unknown-scenario.
+        color          : Plot colour of the milestones.
+        vert_lines     : Whether the plot draws a vertical line at every milestone.
+        timeline_start : First day of the timeline, defaults to 1945-07-01.
+        timeline_end   : Last day of the timeline, defaults to today plus five years.
         """
-        super(Roadmap, self).__init__(*args, **kwargs)
-        self._initkwargs = kwargs
-
-    @property
-    def name(self) -> str:
-        """Name of the scenario"""
-        if not hasattr(self, '_name'):
-            self._name = self._initkwargs.pop('name', 'unknown-scenario')
-        return self._name
-
-    @name.setter
-    def name(self, value: str) -> None:
-        self._name = value
+        super().__init__(timeline_start, timeline_end)
+        self.name = name
+        self.color = color
+        self.vert_lines = vert_lines
+        self._taskgroups: pd.DataFrame | None = None
 
     @property
     def taskgroups(self) -> pd.DataFrame:
-        if not hasattr(self, '_taskgroups'):
-            self._taskgroups = pd.DataFrame({'Name':[], self.name: ''})
+        """Milestones: column ``Name`` and a column named like the roadmap with the deadlines."""
+        if self._taskgroups is None:
+            self._taskgroups = pd.DataFrame(
+                {
+                    TaskgroupColumnLabels.GROUP_NAME: pd.Series(dtype=object),
+                    self.name: pd.Series(dtype=object),
+                }
+            )
         return self._taskgroups
 
     @taskgroups.setter
@@ -58,195 +80,277 @@ class Roadmap(Timeline):
         self._taskgroups = value
 
     @property
-    def color(self) -> str:
-        return self._initkwargs.get('color', '#000000')
-
-    @color.setter
-    def color(self, value: str) -> None:
-        self._initkwargs['color'] = value
-
-    @property
-    def colordict(self) -> dict:
+    def colordict(self) -> dict[str, str]:
         return {self.name: self.color}
 
-    @property
-    def vertLines(self) -> dict:
-        return self._initkwargs.get('vertLines', True)
 
-    @vertLines.setter
-    def vertLines(self, value: bool) -> None:
-        self._initkwargs['vertLines'] = value
+@dataclass
+class _BacklogItem:
+    """A task that still has work left."""
+
+    index: int  # row label in the task list
+    remaining: float
+
 
 class Scenario(Roadmap):
-    def __init__(self, *args, **kwargs) -> None:
-        """Initialize a scenario
+    """A set of resource pools that work off the tasks of a planning file."""
 
+    def __init__(
+        self,
+        name: str = "unknown-scenario",
+        *,
+        planning_file_path: str | None = None,
+        planning_file_backend: type[FileHandler] = CsvRaw,
+        resource_pools: Sequence[ResourcePool] = (),
+        resource_pools_with_tasks: Sequence[str] = (),
+        max_resources: float = math.inf,
+        color: str = "#000000",
+        vert_lines: bool = True,
+        timeline_start: str | dt.date | pd.Timestamp = "1945-07-01",
+        timeline_end: str | dt.date | pd.Timestamp | None = None,
+    ) -> None:
+        """
         Parameters
         ----------
-        name                : Name of the focus area as string, defaults to unknown-scenario.
-        maxResources        : Resources available in FTEs either a constant or a list of tuples (startData, endDate, resource). None if no resources can be used for scheduling.
-        focusareas          : List of focus areas in the scenario, list of resource pools.
-        timelineStart       : Timeline start date as str or datetime.date, defaults to 1945-07-01.
-        timelineEnd         : Timeline end date as str or datetime.date, defaults to today plus five years.
-        planningFilePath    : Path to the planning file path.
-        planningFileBackend : Backend to be used to read the planning file, defaults to projplan.planningFileBackend.csvRaw
-        showUnusedResources : Whether unused resources are shown in the scenario or not, defaults to False
+        name                      : Name of the scenario, defaults to unknown-scenario.
+        planning_file_path        : Path to the planning file (required).
+        planning_file_backend     : Reader for the planning file, defaults to ``CsvRaw``.
+        resource_pools            : The resource pools of the scenario.
+        resource_pools_with_tasks : Names of the pools that work on the tasks of the planning
+                                    file. Pools with a ``<name>-deadline`` column in the task list
+                                    are added automatically.
+        max_resources             : FTEs available in total. The FTEs that the pools do not use
+                                    are given to the pools with ``allocate_free_resources``.
+        color                     : Plot colour of the milestones.
+        vert_lines                : Whether the plot draws a vertical line at every milestone.
+        timeline_start            : First day of the timeline, defaults to 1945-07-01.
+        timeline_end              : Last day of the timeline, defaults to today plus five years.
         """
-        super(Scenario, self).__init__(*args, **kwargs)
-        self._initkwargs = kwargs
-        if 'planningFilePath' not in self._initkwargs:
-            raise Exception("Please define the parameter planningFilePath.")
+        super().__init__(
+            name,
+            color=color,
+            vert_lines=vert_lines,
+            timeline_start=timeline_start,
+            timeline_end=timeline_end,
+        )
+        if planning_file_path is None:
+            raise ValueError("Please define the parameter planning_file_path.")
+        self.planning_file_path = planning_file_path
+        self.planning_file_backend = planning_file_backend
+        self.resource_pools = list(resource_pools)
+        self.max_resources = max_resources
+        self._configured_pools_with_tasks = list(resource_pools_with_tasks)
+        self._tasklist: pd.DataFrame | None = None
+        self._roadmap: pd.DataFrame | None = None
+
+    # -- configuration ---------------------------------------------------------------------
 
     @property
-    def planningFileBackend(self) -> object:
-        return self._initkwargs.get('planningFileBackend', DefaultFileBackend)
-
-    @property
-    def resourcePools(self) -> list[ResourcePool]:
-        if not hasattr(self, '_resourcePools'):
-            self._resourcePools = self._initkwargs.pop('resourcePools', [])
-        return self._resourcePools
-
-    @property
-    def resourcePoolsDict(self) -> dict[str, ResourcePool]:
-        return {rp.name: rp for rp in self.resourcePools}
-
-    @property
-    def maxResources(self) -> int | float:
-        if not hasattr(self, '_maxResources'):
-            self._maxResources = self._initkwargs.pop('maxResources', np.inf)
-        return self._maxResources
-
-    @maxResources.setter
-    def maxResources(self, value: int | float) -> None:
-        self._maxResources = value
+    def resource_pools_dict(self) -> dict[str, ResourcePool]:
+        return {rp.name: rp for rp in self.resource_pools}
 
     @property
     def colormap(self) -> ListedColormap:
-        return ListedColormap(colors=[rp.color for rp in self.resourcePools])
+        return ListedColormap(colors=[rp.color for rp in self.resource_pools])
 
     @property
-    def colordict(self) -> dict:
-        return {rp.name: rp.color for rp in self.resourcePools}
+    def colordict(self) -> dict[str, str]:
+        return {rp.name: rp.color for rp in self.resource_pools}
 
     @property
-    def resourcePoolsWithTasks(self) -> list[str]:
-        if not hasattr(self, '_resourcePoolsToSchedule'):
-            self._resourcePoolsToSchedule = self._initkwargs.pop('resourcePoolsWithTasks', []) # TODO PMi: something weird is going on, when using _resourcePoolsWithTasks this is just duplicated many times when scheduling...
-        localResourcePoolsWithTasks = self._resourcePoolsToSchedule.copy()
-        for columnName in self.tasklist.columns:
-            if ColumnLabelSpecifiers.DEADLINEINDICATOR in columnName:
-                rpwt = columnName.replace(ColumnLabelSpecifiers.DEADLINEINDICATOR, '').replace('-', '')
-                if rpwt not in localResourcePoolsWithTasks:
-                    localResourcePoolsWithTasks.append()
-        return localResourcePoolsWithTasks
+    def resource_pools_with_tasks(self) -> list[str]:
+        """Names of the pools that work on tasks, configured ones first."""
+        names = list(self._configured_pools_with_tasks)
+        if self._tasklist is not None:
+            for column in self._tasklist.columns:
+                pool_name, indicator = split_column_name(column)
+                if (
+                    indicator == ColumnLabelSpecifiers.DEADLINE_INDICATOR
+                    and pool_name
+                    and pool_name not in names
+                ):
+                    names.append(pool_name)
+        return names
 
     @property
     def tasklist(self) -> pd.DataFrame:
+        if self._tasklist is None:
+            raise RuntimeError("The task list is only available after schedule_tasks().")
         return self._tasklist
 
     @tasklist.setter
     def tasklist(self, value: pd.DataFrame) -> None:
         self._tasklist = value
 
-    def scheduleTasks(self):
-        self._initializeScheduling()
-        self._scheduleForward()
-        self._setTaskgroupDeadlines()
+    @property
+    def roadmap(self) -> pd.DataFrame:
+        """FTEs per resource pool and day, available after :meth:`schedule_tasks`."""
+        if self._roadmap is None:
+            raise RuntimeError("The roadmap is only available after schedule_tasks().")
+        return self._roadmap
 
-    def _synchroniseTimelines(self):
+    # -- scheduling ------------------------------------------------------------------------
+
+    def schedule_tasks(self) -> None:
+        """Read the planning file and schedule all tasks, filling in their deadlines."""
+        self._synchronise_timelines()
+        self._read_planning_file()
+        self._build_roadmap()
+        deadlines = self._schedule_forward()
+        self._store_deadlines(deadlines)
+        self._set_taskgroup_deadlines()
+
+    def _synchronise_timelines(self) -> None:
         """Make sure the timelines of the scenario and all the resource pools are synchronized."""
-        # Synchronise all timelines
-        for rp in self.resourcePools:
-            rp.timelineStart = self.timelineStart
-            rp.timelineEnd   = self.timelineEnd
+        for rp in self.resource_pools:
+            rp.timeline_start = self.timeline_start
+            rp.timeline_end = self.timeline_end
 
-    def _initializeScheduling(self) -> None:
-        # Generate the base datastructures
-        self._synchroniseTimelines()
-        self.taskgroups, self.tasklist = self.planningFileBackend.readPlanningFile(self._initkwargs.get('planningFilePath'))
-        self.roadmap  = pd.DataFrame({rp.name: rp.parameters.loc[:,ResourcePool.RESOURCES_COLUMN_LABEL].to_numpy() for rp in self.resourcePools}, index=self.timeline)
+    def _read_planning_file(self) -> None:
+        planning = self.planning_file_backend.read_planning_file(self.planning_file_path)
+        self.taskgroups = planning.taskgroups
+        self._tasklist = planning.tasklist
+        self._rename_generic_columns()
 
-        # For the GitLab Backend we need to rename the generic constraint, priority and deadline column to the specific name for the resourcepool.
-        renamingDict = {ColumnLabelSpecifiers.CONSTRAINTINDICATOR: self.resourcePoolsDict[self.resourcePoolsWithTasks[0]].nameConstraint,
-                        ColumnLabelSpecifiers.DEADLINEINDICATOR: self.resourcePoolsDict[self.resourcePoolsWithTasks[0]].nameDeadline,
-                        ColumnLabelSpecifiers.EFFORTINDICATOR: self.resourcePoolsDict[self.resourcePoolsWithTasks[0]].name,
-                        ColumnLabelSpecifiers.PRIORITYINDICATOR: self.resourcePoolsDict[self.resourcePoolsWithTasks[0]].namePriority}
-        # TODO PMi: renaming seems to be odd
-        for key in renamingDict:
-            if key in self.tasklist.columns:
-                self.tasklist = self.tasklist.rename(columns={key: renamingDict[key]})
-            if key in self.taskgroups.columns:
-                self.taskgroups = self.taskgroups.rename(columns={key: renamingDict[key]})
+        known = self.resource_pools_dict
+        unknown = [name for name in self.resource_pools_with_tasks if name not in known]
+        if unknown:
+            raise ValueError(
+                f"Resource pools with tasks are not defined as resource pools: {unknown}"
+            )
+        if not self.resource_pools_with_tasks:
+            raise ValueError("Please define resource_pools_with_tasks.")
+        missing = [
+            name for name in self.resource_pools_with_tasks if name not in self.tasklist.columns
+        ]
+        if missing:
+            raise ValueError(
+                f"The planning file has no effort column for the resource pools {missing}."
+            )
 
-        # Fill up roadmap to maxResources, if at some point too many resources are allocated keep them.
-        allocatingResourcePools = [rp.name for rp in self.resourcePools if rp.allocateFreeResources]
-        resourcesToDistribute = (self.maxResources - self.roadmap.sum(axis=1)) / len(allocatingResourcePools)
-        resourcesToDistribute.loc[resourcesToDistribute < 0] = 0
-        for allocatingResourcePool in allocatingResourcePools:
-            self.roadmap.loc[:, allocatingResourcePool] = self.roadmap.loc[:, allocatingResourcePool] + resourcesToDistribute
+    def _rename_generic_columns(self) -> None:
+        """Assign the generic columns of some backends (e.g. GitLab) to the first pool with tasks.
 
-        self.backlogs = {rpName: self.tasklist[[TasklistColumnLabels.TASKNUMBER, rpName, self.resourcePoolsDict[rpName].nameConstraint]][self.tasklist[rpName] != 0].copy(deep=True) for rpName in self.resourcePoolsWithTasks}
+        These backends know neither the resource pools nor their names.
+        """
+        generic = {
+            ColumnLabelSpecifiers.EFFORT_INDICATOR,
+            ColumnLabelSpecifiers.CONSTRAINT_INDICATOR,
+            ColumnLabelSpecifiers.DEADLINE_INDICATOR,
+            ColumnLabelSpecifiers.PRIORITY_INDICATOR,
+        }
+        if not (generic & (set(self.tasklist.columns) | set(self.taskgroups.columns))):
+            return
+        if not self._configured_pools_with_tasks:
+            raise ValueError(
+                "The planning file has generic columns, please define resource_pools_with_tasks."
+            )
+        pool = self._configured_pools_with_tasks[0]
+        renaming = {indicator: column_name(pool, indicator) for indicator in generic}
+        self._tasklist = self.tasklist.rename(columns=renaming)
+        self.taskgroups = self.taskgroups.rename(columns=renaming)
 
-        # Setup helper datastructure with the resoucres to
-        self.unusedResources   = pd.DataFrame({rpName: self.resourcePoolsDict[rpName].parameters.loc[:,ResourcePool.RESOURCES_COLUMN_LABEL].to_numpy() for rpName in self.backlogs}, index=self.timeline)
-        self.parallelizability = pd.DataFrame({rpName: self.resourcePoolsDict[rpName].parameters.loc[:,ResourcePool.PARALLELIZABILITY_COLUMN_LABEL].to_numpy() for rpName in self.backlogs}, index=self.timeline)
-        for idx, _ in self.unusedResources.iterrows():
-            if idx.weekday() >= 5:
-                self.unusedResources.loc[idx,:] = 0 # No resources available on weekends
+    def _build_roadmap(self) -> None:
+        index = self.timeline
+        roadmap = pd.DataFrame(
+            {
+                rp.name: rp.parameters[ResourcePool.RESOURCES_COLUMN_LABEL].to_numpy()
+                for rp in self.resource_pools
+            },
+            index=index,
+        )
+        # Fill up the roadmap to max_resources; if at some point too many resources are
+        # allocated keep them.
+        allocating = [rp.name for rp in self.resource_pools if rp.allocate_free_resources]
+        if allocating:
+            if not math.isfinite(self.max_resources):
+                raise ValueError("allocate_free_resources requires a finite max_resources.")
+            free = ((self.max_resources - roadmap.sum(axis=1)) / len(allocating)).clip(lower=0)
+            for name in allocating:
+                roadmap[name] = roadmap[name] + free
+        self._roadmap = roadmap
 
-    def _scheduleForward(self) -> None:
-        dateIdx  = self.roadmap.index.sort_values(ascending=True)[0]
+    def _schedule_forward(self) -> dict[str, dict[int, pd.Timestamp]]:
+        """Work off the backlogs day by day, return the finish day of every task and pool."""
+        index = self.roadmap.index
+        pools = {name: self.resource_pools_dict[name] for name in self.resource_pools_with_tasks}
+        is_weekend = np.asarray(index.weekday >= WEEKEND_FIRST_WEEKDAY)  # type: ignore[attr-defined]
 
-        # Schedule while we haven't reached the end of the roadmap and there are still tasks in the backlog
-        while ((dateIdx in self.roadmap.index) and any([len(backlog) > 0 for backlog in self.backlogs.values()])):
-            # Schedule all backlogs
-            for rpName in self.backlogs:
-                # Schedule as long as we have resources available and there are tasks in the backlog for this resource pool
-                backlogIdx = 0
-                while ((backlogIdx < len(self.backlogs[rpName])) and (self.unusedResources.loc[dateIdx, rpName] > 0) and (len(self.backlogs[rpName]) > 0)):
-                    # How much work can we do for the current task
-                    idx = self.backlogs[rpName].index[backlogIdx]
-                    task = self.backlogs[rpName].loc[idx]
-                    # TODO constraint stalling disabled as not needed for GitLab export. Need to be done properly, like this is just causes issues. There needs to be a clear format that is provided by the backend, preferably without numbering strings but with int numbering
-                    #if (len(task[self.resourcePoolsDict[rpName].nameConstraint]) > 0 and
-                    #    self.backlogs[rpName][TasklistColumnLabels.TASKNUMBER].str.contains(task[self.resourcePoolsDict[rpName].nameConstraint]).any()
-                    #    self.backlogs[rpName][TasklistColumnLabels.TASKNUMBER].isin
-                    #   ):
-                    #   # Task is stalled due to constraint
-                    #   backlogIdx = backlogIdx + 1
-                    #   continue
-                    resourcesAvailable = min([1, self.unusedResources.loc[dateIdx, rpName]/self.parallelizability.loc[dateIdx, rpName], task[rpName]])
-                    # Do work, i.e. remove it from the backlog and from unused Resources
-                    self.backlogs[rpName].loc[idx, rpName] = task[rpName] - (self.resourcePoolsDict[rpName].parameters.loc[dateIdx, ResourcePool.EFFICIENCY_COLUMN_LABEL] * resourcesAvailable)
-                    self.unusedResources.loc[dateIdx, rpName] = self.unusedResources.loc[dateIdx, rpName] - resourcesAvailable
+        unused = {}
+        parallelizability = {}
+        efficiency = {}
+        backlogs: dict[str, list[_BacklogItem]] = {}
+        for name, rp in pools.items():
+            parameters = rp.parameters
+            unused[name] = np.where(
+                is_weekend, 0.0, parameters[ResourcePool.RESOURCES_COLUMN_LABEL].to_numpy()
+            )
+            parallelizability[name] = parameters[
+                ResourcePool.PARALLELIZABILITY_COLUMN_LABEL
+            ].to_numpy()
+            efficiency[name] = parameters[ResourcePool.EFFICIENCY_COLUMN_LABEL].to_numpy()
+            work = self.tasklist[name]
+            backlogs[name] = [
+                _BacklogItem(cast("int", task_index), float(remaining))
+                for task_index, remaining in work[work != 0].items()
+            ]
 
-                    # Deal with rounding errors
-                    ROUNDING_ERROR_MIN = 0.01
-                    if self.backlogs[rpName].loc[idx, rpName] < ROUNDING_ERROR_MIN:
-                        self.backlogs[rpName].loc[idx, rpName] = 0
-                    if self.unusedResources.loc[dateIdx, rpName] < ROUNDING_ERROR_MIN:
-                        self.unusedResources.loc[dateIdx, rpName] = 0
+        finished: dict[str, dict[int, pd.Timestamp]] = {name: {} for name in pools}
+        day = 0
+        # Schedule until the end of the timeline or until all backlogs are empty.
+        while day < len(index) and any(backlogs.values()):
+            for name, backlog in backlogs.items():
+                available = unused[name][day]
+                day_efficiency = efficiency[name][day]
+                for item in backlog:
+                    if available <= 0 or day_efficiency <= 0:
+                        break
+                    # Work on the task: it gets at most one FTE, its share of the unused
+                    # resources, and no more than it needs to finish.
+                    spent = min(
+                        1.0,
+                        available / parallelizability[name][day],
+                        item.remaining / day_efficiency,
+                    )
+                    item.remaining -= day_efficiency * spent
+                    available -= spent
+                    if item.remaining < ROUNDING_ERROR_MIN:
+                        item.remaining = 0.0
+                        finished[name][item.index] = index[day]
+                    if available < ROUNDING_ERROR_MIN:
+                        available = 0.0
+                backlogs[name] = [item for item in backlog if item.remaining > 0]
+            day += 1
 
-                    backlogIdx = backlogIdx + 1
+        logger.info("Finished scheduling at date %s", index[min(day, len(index) - 1)])
+        for name, backlog in backlogs.items():
+            logger.info("%d tasks remaining in backlog for %s", len(backlog), name)
+        return finished
 
-                    # Remove finished tasks from backlog and set deadline in tasklist
-                    finishedTasks = self.backlogs[rpName][self.backlogs[rpName][rpName] == 0]
-                    self.tasklist.loc[self.tasklist[TasklistColumnLabels.TASKNUMBER].isin(finishedTasks[TasklistColumnLabels.TASKNUMBER]), self.resourcePoolsDict[rpName].nameDeadline] = dateIdx
-                    self.backlogs[rpName] = self.backlogs[rpName][self.backlogs[rpName][rpName] != 0]
-            # Increment dateIdx
-            dateIdx = dateIdx + pd.DateOffset(days=1)
+    def _store_deadlines(self, deadlines: dict[str, dict[int, pd.Timestamp]]) -> None:
+        for name, finished in deadlines.items():
+            deadline_column = self.resource_pools_dict[name].name_deadline
+            self.tasklist[deadline_column] = pd.Series(
+                [finished.get(cast("int", i), "") for i in self.tasklist.index],
+                index=self.tasklist.index,
+                dtype=object,
+            )
 
-        print("Finished scheduling at date " + str(dateIdx))
-        for rpName in self.backlogs:
-            print("{} tasks remaining in backlog for {}".format(len(self.backlogs[rpName]), rpName))
+    def _set_taskgroup_deadlines(self) -> None:
+        """The deadline of a task group is the latest deadline of its tasks.
 
-    def _setTaskgroupDeadlines(self) -> None:
-        for taskgroupIdx, _ in self.taskgroups.iterrows():
-            for rpName in self.resourcePoolsWithTasks:
-                tmp = self.tasklist[self.tasklist[TasklistColumnLabels.TASKGROUPIDX] == taskgroupIdx][self.resourcePoolsDict[rpName].nameDeadline]
-                tmp = tmp[tmp.notna()]
-                tmp = tmp[tmp != '']
-                if type(tmp.max()) != float:
-                    self.taskgroups.loc[taskgroupIdx, self.resourcePoolsDict[rpName].nameDeadline] = tmp.max()
-
+        A group only gets a deadline if all its tasks with work for the pool are scheduled.
+        """
+        group_idx = self.tasklist[TasklistColumnLabels.TASK_GROUP_IDX]
+        for name in self.resource_pools_with_tasks:
+            column = self.resource_pools_dict[name].name_deadline
+            deadlines = pd.to_datetime(
+                self.tasklist[column].where(self.tasklist[column] != ""), errors="coerce"
+            )
+            latest = deadlines.groupby(group_idx).max().dropna()
+            unfinished = ((self.tasklist[name] != 0) & deadlines.isna()).groupby(group_idx).any()
+            self.taskgroups[column] = self.taskgroups.get(column, "")
+            self.taskgroups[column] = self.taskgroups[column].astype(object)
+            for group_index, deadline in latest.items():
+                if not unfinished.get(group_index, False):
+                    self.taskgroups.loc[group_index, column] = deadline

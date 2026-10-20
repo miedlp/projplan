@@ -3,155 +3,211 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-import pandas as pd
+"""Resource pools: who can work on which tasks, how much, and how efficiently."""
+
+from __future__ import annotations
+
 import datetime as dt
+from collections.abc import Sequence
+from numbers import Real
+from typing import TypeAlias
+
 import numpy as np
+import pandas as pd
 
-from projplan.timehandling import Timeline
-from projplan import ColumnLabelSpecifiers
+from projplan.labels import ColumnLabelSpecifiers, column_name
+from projplan.timehandling import DateHandler, Timeline
 
-class Constraint(object):
-    def __init__(self, start: dt.datetime | None, end: dt.datetime | None, value: float):
+DateLike: TypeAlias = str | dt.date | pd.Timestamp | None
+# (start, end, efficiency, resources, parallelizability)
+ParameterSpan: TypeAlias = tuple[DateLike, DateLike, float, float, float]
+
+
+class Constraint:
+    """A value that applies between ``start`` and ``end`` (inclusive).
+
+    A missing (``None``) start or end means the span is open on that side.
+    """
+
+    def __init__(self, start: DateLike, end: DateLike, value: float) -> None:
         self.start = start
-        self.end   = end
+        self.end = end
         self.value = value
 
     @staticmethod
-    def infiniteStart() -> dt.datetime:
-        return dt.datetime(year=1,month=1,day=1)
+    def infinite_start() -> dt.datetime:
+        return dt.datetime(year=1, month=1, day=1)
 
     @staticmethod
-    def infiniteEnd() -> dt.datetime:
-        return dt.datetime(year=9999,month=12,day=31)
+    def infinite_end() -> dt.datetime:
+        return dt.datetime(year=9999, month=12, day=31)
+
+    @staticmethod
+    def _to_datetime(value: DateLike) -> dt.datetime | None:
+        if value is None:
+            return None
+        if isinstance(value, dt.datetime):  # includes pd.Timestamp
+            return value
+        if isinstance(value, dt.date):
+            return dt.datetime.combine(value, dt.time())
+        if isinstance(value, str):
+            return DateHandler(value).as_datetime
+        raise TypeError(f"Cannot convert {type(value).__name__} to a date.")
 
     @property
     def start(self) -> dt.datetime:
-        if self._start is not None:
-            return self._start
-        else:
-            return Constraint.infiniteStart()
+        return self._start if self._start is not None else Constraint.infinite_start()
 
     @start.setter
-    def start(self, value: dt.datetime) -> None:
-        if type(value) is dt.datetime:
-            self._start = value
-        elif type(value) is dt.date:
-            self._start = dt.datetime.combine(value, dt.time(hour=0,minute=0,second=0))
-        else:
-            self._start = None
+    def start(self, value: DateLike) -> None:
+        self._start = self._to_datetime(value)
 
     @property
     def end(self) -> dt.datetime:
-        if self._end is not None:
-            return self._end
-        else:
-            return Constraint.infiniteEnd()
+        return self._end if self._end is not None else Constraint.infinite_end()
 
     @end.setter
-    def end(self, value: dt.datetime | dt.date) -> None:
-        if type(value) is dt.datetime:
-            self._end = value
-        elif type(value) is dt.date:
-            self._end = dt.datetime.combine(value, dt.time(hour=0,minute=0,second=0))
-        else:
-            self._end = None
+    def end(self, value: DateLike) -> None:
+        self._end = self._to_datetime(value)
+
 
 class ResourcePool(Timeline):
-    """TODO PMi"""
-    RESOURCES_COLUMN_LABEL         = 'resources'
-    EFFICIENCY_COLUMN_LABEL        = 'efficiency'
-    PARALLELIZABILITY_COLUMN_LABEL = 'parallelizability'
+    """Resources that work on a specific set of tasks.
 
-    def __init__(self, *args, **kwargs) -> None:
-        """Initialize a resource pool
-        A resource pool are resources that can be used by a specific set of taks the team is working
-        on, which can either be something generic like customer support, or a specific project.
+    A resource pool can be something generic like customer support, or a specific
+    project. For every day of the timeline it knows
 
+    * ``resources``         : how many FTEs are available,
+    * ``efficiency``        : how much work one FTE-day gets done,
+    * ``parallelizability`` : among how many tasks the resources are spread
+      at most (a task never gets more than one FTE per day).
+    """
+
+    RESOURCES_COLUMN_LABEL = "resources"
+    EFFICIENCY_COLUMN_LABEL = "efficiency"
+    PARALLELIZABILITY_COLUMN_LABEL = "parallelizability"
+    _PARAMETER_COLUMNS = (
+        EFFICIENCY_COLUMN_LABEL,
+        RESOURCES_COLUMN_LABEL,
+        PARALLELIZABILITY_COLUMN_LABEL,
+    )
+
+    def __init__(
+        self,
+        name: str = "General",
+        *,
+        label: str | None = None,
+        init_params: float | Sequence[ParameterSpan] | None = None,
+        default_efficiency: float = 1.0,
+        default_resources: float = 0.0,
+        default_parallelizability: float = 1.0,
+        allocate_free_resources: bool = False,
+        yield_unused_resources: bool = False,
+        color: str = "#000000",
+        timeline_start: str | dt.date | pd.Timestamp = "1945-07-01",
+        timeline_end: str | dt.date | pd.Timestamp | None = None,
+    ) -> None:
+        """
         Parameters
         ----------
-        name                   : Name of the resource pool as string, defaults to "General".
-        resources              : Resources allocated in this pool as list of tuples(start, end, resource) or constant, i.e. list[tuple[dt.datetime | None,dt.datetime | None,float]] | float. None if no resources can be used for scheduling.
-        allocateFreeResources  : Boolean, true if the resource pool can allocate free resources within a scenario (get more resources than defined in resources), defaults to false.
-        yieldUnusedResources   : Boolean, true if the resource pool can yield unused resources within a scenario (get more resources than defined in resources), defaults to false.
-        color                  : Plotting colour for this focus area.
-        timelineStart          : Timeline start date as str or datetime.date, defaults to 1945-07-01.
-        timelineEnd            : Timeline end date as str or datetime.date, defaults to today plus five years.
-        efficiency             : Amount of work that can be done per task and timestep, defaults to 1.
+        name                      : Name of the resource pool, defaults to "General".
+        label                     : Name shown in plot legends, defaults to ``name``.
+        init_params               : Constant number of FTEs, or a list of
+                                    ``(start, end, efficiency, resources, parallelizability)``
+                                    tuples. Days not covered by any tuple take the value of the
+                                    closest covered day. ``None`` uses the defaults everywhere.
+        default_efficiency        : Efficiency where nothing else is defined, defaults to 1.
+        default_resources         : FTEs where nothing else is defined, defaults to 0.
+        default_parallelizability : Parallelizability where nothing else is defined, defaults to 1.
+                                    Must be larger than 0.
+        allocate_free_resources   : True if the pool may take over FTEs of its scenario that no
+                                    other pool uses (see ``Scenario.max_resources``).
+        yield_unused_resources    : True if the pool gives up FTEs it cannot use. Reserved,
+                                    currently has no effect.
+        color                     : Plot colour of the pool.
+        timeline_start            : First day of the timeline, defaults to 1945-07-01.
+        timeline_end              : Last day of the timeline, defaults to today plus five years.
         """
-        super(ResourcePool, self).__init__(*args, **kwargs)
-        self._defaultParameter = {ResourcePool.EFFICIENCY_COLUMN_LABEL:        kwargs.pop('defaultEfficiency', 1.0),
-                                  ResourcePool.RESOURCES_COLUMN_LABEL:         kwargs.pop('defaultResources',  0.0),
-                                  ResourcePool.PARALLELIZABILITY_COLUMN_LABEL: kwargs.pop('defaultParallelizability', -1.0)}
-        self._initkwargs = kwargs
+        super().__init__(timeline_start, timeline_end)
+        if default_parallelizability <= 0:
+            raise ValueError("default_parallelizability must be larger than 0.")
+        self.name = name
+        self.label = label if label is not None else name
+        self.allocate_free_resources = allocate_free_resources
+        self.yield_unused_resources = yield_unused_resources
+        self.color = color
+        self._init_params = init_params
+        self._defaults = {
+            self.EFFICIENCY_COLUMN_LABEL: default_efficiency,
+            self.RESOURCES_COLUMN_LABEL: default_resources,
+            self.PARALLELIZABILITY_COLUMN_LABEL: default_parallelizability,
+        }
+        self._parameters: pd.DataFrame | None = None
+        self._parameters_key: tuple[str, str] | None = None
 
     def __str__(self) -> str:
         return self.name
 
-    @property
-    def name(self) -> str:
-        """Name of the resource pool"""
-        return self._initkwargs.get('name', 'General')
+    def __repr__(self) -> str:
+        return f"ResourcePool({self.name!r})"
 
     @property
-    def label(self) -> str:
-        """Name of the scenario"""
-        if not hasattr(self, '_label'):
-            self._label = self._initkwargs.pop('label', self.name)
-        return self._label
-
-    @label.setter
-    def label(self, value: str) -> None:
-        self._label = value
+    def name_constraint(self) -> str:
+        return column_name(self.name, ColumnLabelSpecifiers.CONSTRAINT_INDICATOR)
 
     @property
-    def nameConstraint(self) -> str:
-        return self.name + '-' + ColumnLabelSpecifiers.CONSTRAINTINDICATOR
+    def name_priority(self) -> str:
+        return column_name(self.name, ColumnLabelSpecifiers.PRIORITY_INDICATOR)
 
     @property
-    def namePriority(self) -> str:
-        return self.name + '-' + ColumnLabelSpecifiers.PRIORITYINDICATOR
-
-    @property
-    def nameDeadline(self) -> str:
-        return self.name + '-' + ColumnLabelSpecifiers.DEADLINEINDICATOR
-
-    @property
-    def allocateFreeResources(self) -> bool:
-        return self._initkwargs.get('allocateFreeResources', False)
-
-    @property
-    def yieldUnusedResources(self) -> bool:
-        return self._initkwargs.get('yieldUnusedResources', False)
-
-    @property
-    def color(self) -> str:
-        return self._initkwargs.get('color', '#000000')
+    def name_deadline(self) -> str:
+        return column_name(self.name, ColumnLabelSpecifiers.DEADLINE_INDICATOR)
 
     @property
     def parameters(self) -> pd.DataFrame:
-        if hasattr(self, '_parameters'):
-            doUpdate = ((self._parameters.index[0] != self._timelineStart.asPdTimestamp) or (self._parameters.index[-1] != self._timelineEnd.asPdTimestamp))
-        else:
-            doUpdate = True
-        if doUpdate:
-            self._parameters = pd.DataFrame({ResourcePool.EFFICIENCY_COLUMN_LABEL:        np.full(self.timeline.shape, np.nan),
-                                             ResourcePool.RESOURCES_COLUMN_LABEL:         np.full(self.timeline.shape, np.nan),
-                                             ResourcePool.PARALLELIZABILITY_COLUMN_LABEL: np.full(self.timeline.shape, np.nan)}, index=self.timeline)
-            initParams = self._initkwargs.get('initParams', None)
-            if initParams is not None:
-                constraints = {ResourcePool.EFFICIENCY_COLUMN_LABEL: [], ResourcePool.RESOURCES_COLUMN_LABEL: [], ResourcePool.PARALLELIZABILITY_COLUMN_LABEL: []}
-                if type(initParams) is float or type(initParams) is int:
-                    constraints[ResourcePool.EFFICIENCY_COLUMN_LABEL].append(Constraint(None, None, self._defaultParameter[ResourcePool.EFFICIENCY_COLUMN_LABEL]))
-                    constraints[ResourcePool.RESOURCES_COLUMN_LABEL].append(Constraint(None, None, initParams))
-                    constraints[ResourcePool.PARALLELIZABILITY_COLUMN_LABEL].append(Constraint(None, None, self._defaultParameter[ResourcePool.PARALLELIZABILITY_COLUMN_LABEL]))
-                elif type(initParams) is list:
-                    for (start, end, efficency, resources, parallelizability) in initParams:
-                        constraints[ResourcePool.EFFICIENCY_COLUMN_LABEL].append(Constraint(start, end, efficency))
-                        constraints[ResourcePool.RESOURCES_COLUMN_LABEL].append(Constraint(start, end, resources))
-                        constraints[ResourcePool.PARALLELIZABILITY_COLUMN_LABEL].append(Constraint(start, end, parallelizability))
-                for column in [ResourcePool.EFFICIENCY_COLUMN_LABEL, ResourcePool.RESOURCES_COLUMN_LABEL, ResourcePool.PARALLELIZABILITY_COLUMN_LABEL]:
-                    for constraint in constraints[column]:
-                        self._parameters.loc[(self._parameters.index >= constraint.start) & (self._parameters.index <= constraint.end), column] = constraint.value
-                    self._parameters.loc[:,column] = self._parameters.loc[:,column].ffill()
-                    self._parameters.loc[:,column] = self._parameters.loc[:,column].bfill()
+        """Efficiency, resources and parallelizability for every day of the timeline."""
+        key = (self.timeline_start, self.timeline_end)
+        if self._parameters is None or self._parameters_key != key:
+            self._parameters = self._build_parameters()
+            self._parameters_key = key
         return self._parameters
+
+    def _build_parameters(self) -> pd.DataFrame:
+        timeline = self.timeline
+        parameters = pd.DataFrame(
+            {column: np.full(timeline.shape, np.nan) for column in self._PARAMETER_COLUMNS},
+            index=timeline,
+        )
+        constraints: dict[str, list[Constraint]] = {col: [] for col in self._PARAMETER_COLUMNS}
+        init_params = self._init_params
+        if isinstance(init_params, Real) and not isinstance(init_params, bool):
+            constraints[self.EFFICIENCY_COLUMN_LABEL].append(
+                Constraint(None, None, self._defaults[self.EFFICIENCY_COLUMN_LABEL])
+            )
+            constraints[self.RESOURCES_COLUMN_LABEL].append(
+                Constraint(None, None, float(init_params))
+            )
+            constraints[self.PARALLELIZABILITY_COLUMN_LABEL].append(
+                Constraint(None, None, self._defaults[self.PARALLELIZABILITY_COLUMN_LABEL])
+            )
+        elif isinstance(init_params, Sequence) and not isinstance(init_params, str):
+            for start, end, efficiency, resources, parallelizability in init_params:
+                constraints[self.EFFICIENCY_COLUMN_LABEL].append(Constraint(start, end, efficiency))
+                constraints[self.RESOURCES_COLUMN_LABEL].append(Constraint(start, end, resources))
+                constraints[self.PARALLELIZABILITY_COLUMN_LABEL].append(
+                    Constraint(start, end, parallelizability)
+                )
+        elif init_params is not None:
+            raise TypeError("init_params must be a number or a sequence of 5-tuples.")
+        for column, column_constraints in constraints.items():
+            for constraint in column_constraints:
+                in_span = (parameters.index >= constraint.start) & (
+                    parameters.index <= constraint.end
+                )
+                parameters.loc[in_span, column] = constraint.value
+            parameters[column] = parameters[column].ffill().bfill().fillna(self._defaults[column])
+        if (parameters[self.PARALLELIZABILITY_COLUMN_LABEL] <= 0).any():
+            raise ValueError(
+                f"Parallelizability of resource pool {self.name!r} must be larger than 0."
+            )
+        return parameters

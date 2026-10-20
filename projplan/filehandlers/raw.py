@@ -3,25 +3,48 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-import re
-import pandas as pd
-import numpy as np
+"""Reader for the generic numbered planning CSV."""
+
+from __future__ import annotations
 
 import pathlib as pl
+import re
 
-from projplan.filehandlers.base import filehandlers
+import pandas as pd
 
-from projplan             import TaskgroupColumnLabels, TasklistColumnLabels, ColumnLabelSpecifiers
-from projplan.filehandlers import SearchRegex
+from projplan.filehandlers.base import FileHandler, PlanningData
+from projplan.labels import (
+    ColumnLabelSpecifiers,
+    SearchRegex,
+    TaskgroupColumnLabels,
+    TasklistColumnLabels,
+    column_name,
+    split_column_name,
+)
 
-class CsvRaw(filehandlers):
+_TEXT_INDICATORS = (
+    ColumnLabelSpecifiers.CONSTRAINT_INDICATOR,
+    ColumnLabelSpecifiers.DEADLINE_INDICATOR,
+)
+
+
+class CsvRaw(FileHandler):
+    """Read a CSV in which task groups (``1.1``) and tasks (``1.1.1``) are numbered.
+
+    The first two columns are the number and the name of the row. Every further column
+    belongs to a resource pool ``Pool``: ``Pool`` holds the effort of a task, ``Pool-constraint``
+    the number of a task it depends on, and ``Pool-deadline`` a fixed deadline. Missing columns
+    of a pool are added.
+    """
+
     NUM_FIXED_COLUMNS = 2
-    @staticmethod
-    def getDataFileEnding() -> str:
-        return '.csv'
 
     @staticmethod
-    def readPlanningFile(filepath: pl.Path) -> pd.DataFrame:
+    def data_file_ending() -> str:
+        return ".csv"
+
+    @staticmethod
+    def read_planning_file(filepath: str | pl.Path) -> PlanningData:
         """
         Parameters
         ----------
@@ -29,55 +52,59 @@ class CsvRaw(filehandlers):
 
         Return
         ------
-        A tuple consisting of two dataframes: (Taskgroups, Tasklist)
+        A named tuple of two dataframes: (taskgroups, tasklist)
         """
-        if type(filepath) is str:
-            filepath = pl.Path(filepath)
+        path = FileHandler.check_file(filepath)
+        # Read everything as text: group numbers like "1.1" must not become floats.
+        rawcsv = pd.read_csv(path, dtype=str, skipinitialspace=True, skip_blank_lines=True)
+        rawcsv.columns = [str(column).strip() for column in rawcsv.columns]
+        if len(rawcsv.columns) <= CsvRaw.NUM_FIXED_COLUMNS:
+            raise ValueError(f"Planning file {str(path)!r} has no resource pool columns.")
+        rawcsv = rawcsv.apply(lambda column: column.str.strip())
 
-        if not filepath.exists():
-            raise ValueError('planning path is not valid')
+        # Ensure that effort, constraint and deadline column are present for every pool.
+        for column in list(rawcsv.columns[CsvRaw.NUM_FIXED_COLUMNS :]):
+            pool_name, _ = split_column_name(column)
+            for indicator in (
+                ColumnLabelSpecifiers.EFFORT_INDICATOR,
+                *_TEXT_INDICATORS,
+            ):
+                complementary = column_name(pool_name, indicator)
+                if complementary not in rawcsv.columns:
+                    rawcsv[complementary] = pd.NA
 
-        rawcsv = pd.read_csv(filepath, sep='\s*,\s*', engine='python')
-
-        # Ensure that there are all columns present
-        for column in rawcsv.columns[CsvRaw.NUM_FIXED_COLUMNS:]:
-            if ColumnLabelSpecifiers.CONSTRAINTINDICATOR in column:
-                # Constraint column
-                complementaryColumns = [column.replace(ColumnLabelSpecifiers.CONSTRAINTINDICATOR, '').replace('-',''),
-                                        column.replace(ColumnLabelSpecifiers.CONSTRAINTINDICATOR, ColumnLabelSpecifiers.DEADLINEINDICATOR)
-                                       ]
-            elif ColumnLabelSpecifiers.DEADLINEINDICATOR in column:
-                # Deadline column
-                complementaryColumns = [column.replace(ColumnLabelSpecifiers.DEADLINEINDICATOR, '').replace('-',''),
-                                        column.replace(ColumnLabelSpecifiers.DEADLINEINDICATOR, ColumnLabelSpecifiers.CONSTRAINTINDICATOR)
-                                       ]
+        pool_columns = list(rawcsv.columns[CsvRaw.NUM_FIXED_COLUMNS :])
+        for column in pool_columns:
+            if split_column_name(column)[1] in _TEXT_INDICATORS:
+                rawcsv[column] = rawcsv[column].fillna("")
             else:
-                # Effort column
-                complementaryColumns = [column + '-' + ColumnLabelSpecifiers.CONSTRAINTINDICATOR,
-                                        column + '-' + ColumnLabelSpecifiers.DEADLINEINDICATOR
-                                       ]
-            for complementaryColumn in complementaryColumns:
-                if complementaryColumn not in rawcsv.columns:
-                    rawcsv.insert(len(rawcsv.columns), complementaryColumn, np.full(rawcsv.index.shape, ''))
+                rawcsv[column] = pd.to_numeric(rawcsv[column], errors="raise").fillna(0.0)
 
-        for column in rawcsv.columns:
-            if ColumnLabelSpecifiers.CONSTRAINTINDICATOR in column or ColumnLabelSpecifiers.DEADLINEINDICATOR in column:
-                rawcsv[column] = rawcsv[column].fillna('')
-            else:
-                rawcsv[column] = rawcsv[column].fillna(0.0)
+        group_rows: list[dict[str, str]] = []
+        task_rows: list[dict[str, object]] = []
+        for line, row in enumerate(rawcsv.itertuples(index=False), start=2):
+            number, name = str(row[0]), str(row[1])
+            if re.fullmatch(SearchRegex.REGEX_TASK_GROUP_NUMBER, number):
+                group_rows.append({TaskgroupColumnLabels.GROUP_NAME: name})
+            elif re.fullmatch(SearchRegex.REGEX_TASK_NUMBER, number):
+                if not group_rows:
+                    raise ValueError(
+                        f"Line {line} of {str(path)!r}: task {number} precedes the first group."
+                    )
+                task_rows.append(
+                    {
+                        TasklistColumnLabels.TASK_GROUP_IDX: len(group_rows) - 1,
+                        TasklistColumnLabels.TASK_NAME: name,
+                        TasklistColumnLabels.TASK_NUMBER: number,
+                        **dict(zip(pool_columns, row[CsvRaw.NUM_FIXED_COLUMNS :], strict=True)),
+                    }
+                )
 
-        tasklist   = pd.DataFrame(columns=list(TasklistColumnLabels.allConstantDict().values()) + list(rawcsv.columns[CsvRaw.NUM_FIXED_COLUMNS:]))
-        taskgroups = pd.DataFrame(columns=TaskgroupColumnLabels.allConstantDict().values())
-
-        for _, row in rawcsv.iterrows():
-            if re.match(SearchRegex.REGEX_TASKGROUPNUMBER, row[CSVColumnLabels.TASKNUMBER]) is not None:
-                # This is a group line
-                taskgroups.loc[len(taskgroups.index)] = [row[CSVColumnLabels.TASKNAME]]
-            elif re.match(SearchRegex.REGEX_TASKNUMBER, row[CSVColumnLabels.TASKNUMBER]) is not None:
-                # This is a task line
-                tasklist.loc[len(tasklist.index)] = [taskgroups.index[-1], row[CSVColumnLabels.TASKNAME], row[CSVColumnLabels.TASKNUMBER]] + list(row.iloc[CsvRaw.NUM_FIXED_COLUMNS:])
-
-        for column in tasklist.columns:
-            if ColumnLabelSpecifiers.DEADLINEINDICATOR in column:
-                taskgroups.insert(len(taskgroups.columns), column, np.full(taskgroups.index.shape, ''))
-        return (taskgroups, tasklist)
+        taskgroups = pd.DataFrame(group_rows, columns=[TaskgroupColumnLabels.GROUP_NAME])
+        tasklist = pd.DataFrame(
+            task_rows, columns=[*TasklistColumnLabels.all_values(), *pool_columns]
+        )
+        for column in pool_columns:
+            if split_column_name(column)[1] == ColumnLabelSpecifiers.DEADLINE_INDICATOR:
+                taskgroups[column] = ""
+        return PlanningData(taskgroups, tasklist)

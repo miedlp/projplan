@@ -1,26 +1,47 @@
 # Copyright (c) 2023-2024 METTLER TOLEDO
+# Copyright (c) 2024 Philipp Miedl
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-import re
-import pandas as pd
-import numpy as np
+"""Reader for the CSV export of GitLab issues."""
+
+from __future__ import annotations
 
 import pathlib as pl
+import re
 
-from projplan.filehandlers.base import filehandlers
+import pandas as pd
 
-from projplan              import TaskgroupColumnLabels, TasklistColumnLabels, ColumnLabelSpecifiers
-from projplan.filehandlers import SearchRegex
+from projplan.filehandlers.base import FileHandler, PlanningData
+from projplan.labels import ColumnLabelSpecifiers, TaskgroupColumnLabels, TasklistColumnLabels
 
-class GitlabCsv(filehandlers):
-    MILESTONE_UNDETERMINED = 'undetermined'
+SECONDS_PER_WORKDAY = 8 * 3600
+PRIORITY_LABELS = (("priority::high", 3), ("priority::medium", 2), ("priority::low", 1))
+REQUIRED_COLUMNS = ("Milestone", "Labels", "Title", "Issue ID", "Time Estimate")
+
+
+def _natural_key(text: str) -> list[tuple[int, int | str]]:
+    """Sort key that orders ``v2.0.0`` before ``v10.0.0``."""
+    return [(0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", text)]
+
+
+class GitlabCsv(FileHandler):
+    """Read issues exported from GitLab.
+
+    Milestones become task groups, ordered by version number. Issues without a milestone
+    go to the milestone ``undetermined``, which is always the last group. The time estimate
+    (seconds) is converted to work days of eight hours and the ``priority::*`` labels to a
+    priority from 1 (low) to 3 (high); issues without such a label get priority 0.
+    """
+
+    MILESTONE_UNDETERMINED = "undetermined"
+
     @staticmethod
-    def getDataFileEnding() -> str:
-        return '.csv'
+    def data_file_ending() -> str:
+        return ".csv"
 
     @staticmethod
-    def readPlanningFile(filepath: pl.Path) -> pd.DataFrame:
+    def read_planning_file(filepath: str | pl.Path) -> PlanningData:
         """
         Parameters
         ----------
@@ -28,57 +49,57 @@ class GitlabCsv(filehandlers):
 
         Return
         ------
-        A tuple consisting of two dataframes: (Taskgroups, Tasklist)
+        A named tuple of two dataframes: (taskgroups, tasklist)
         """
-        if type(filepath) is str:
-            filepath = pl.Path(filepath)
+        path = FileHandler.check_file(filepath)
+        rawcsv = pd.read_csv(path, skip_blank_lines=True)
+        missing = [column for column in REQUIRED_COLUMNS if column not in rawcsv.columns]
+        if missing:
+            raise ValueError(f"GitLab export {str(path)!r} lacks the columns {missing}.")
 
-        if not filepath.exists():
-            raise ValueError('planning path is not valid')
+        undetermined = GitlabCsv.MILESTONE_UNDETERMINED
+        milestones = sorted(
+            {m for m in rawcsv["Milestone"].dropna() if m != undetermined}, key=_natural_key
+        )
+        group_names = [*milestones, undetermined]
+        group_index = {name: idx for idx, name in enumerate(group_names)}
+        taskgroups = pd.DataFrame(
+            {
+                TaskgroupColumnLabels.GROUP_NAME: group_names,
+                ColumnLabelSpecifiers.DEADLINE_INDICATOR: [""] * len(group_names),
+            }
+        )
 
-        rawcsv = pd.read_csv(filepath, engine='python',skip_blank_lines=True)
-
-        taskgroups = pd.DataFrame(columns=list(TaskgroupColumnLabels.allConstantDict().values()) + [ColumnLabelSpecifiers.DEADLINEINDICATOR])
-        tasklist   = pd.DataFrame(columns=list(TasklistColumnLabels.allConstantDict().values()) + [ColumnLabelSpecifiers.EFFORTINDICATOR, ColumnLabelSpecifiers.PRIORITYINDICATOR, ColumnLabelSpecifiers.CONSTRAINTINDICATOR])
-
-        # Get all milestones (release versions) and sort them with increasing version number
-        # If the undetermined milestone is not present, add it. This one will be used for all
-        # tasks that are not assigned to a release.
-        tmp = pd.DataFrame(rawcsv['Milestone'].unique()).dropna().to_numpy().transpose()
-        tmp.sort()
-        if GitlabCsv.MILESTONE_UNDETERMINED not in tmp:
-            tmp[0,-1] = GitlabCsv.MILESTONE_UNDETERMINED
-        taskgroups[TaskgroupColumnLabels.GROUNAME] = tmp.flatten()
-        taskgroups = taskgroups.fillna('')
-        # Ensure the undetermined milestone is the last one
-        idxUndetermined  = taskgroups.index[taskgroups[TaskgroupColumnLabels.GROUNAME] == GitlabCsv.MILESTONE_UNDETERMINED]
-        row_to_move = taskgroups.iloc[idxUndetermined]
-        # Remove the row and append it to the end
-        taskgroups = taskgroups.drop(taskgroups.index[idxUndetermined])
-        taskgroups = taskgroups.reset_index(drop=True)
-        taskgroups.loc[len(taskgroups.index)] = row_to_move.values[0]
-
+        rows = []
         for _, row in rawcsv.iterrows():
-            taskgroupindex = taskgroups.index[taskgroups['Name'] == row['Milestone']]
-            if len(taskgroupindex) == 0:
-                taskgroupindex = taskgroups.index[-1]
-            else:
-                taskgroupindex = taskgroupindex[-1]
-            if 'priority::high' in row['Labels']:
-                priority = 3
-            elif 'priority::medium' in row['Labels']:
-                priority = 2
-            elif 'priority::low' in row['Labels']:
-                priority = 1
-            else:
-                priority = 0
-            tasklist.loc[len(tasklist.index)] = [
-                        taskgroupindex,
-                        row['Title'],
-                        row['Issue ID'],
-                        row['Time Estimate'] / 3600 / 8, # Time Estimate in seconds to 8h work days
-                        priority,
-                        ''
-                        ]
-        tasklist = tasklist.sort_values(by=[TasklistColumnLabels.TASKGROUPIDX, ColumnLabelSpecifiers.PRIORITYINDICATOR], ascending=[True, False])
-        return (taskgroups, tasklist)
+            labels = row["Labels"] if isinstance(row["Labels"], str) else ""
+            priority = next((value for label, value in PRIORITY_LABELS if label in labels), 0)
+            rows.append(
+                {
+                    TasklistColumnLabels.TASK_GROUP_IDX: group_index.get(
+                        row["Milestone"], group_index[undetermined]
+                    ),
+                    TasklistColumnLabels.TASK_NAME: row["Title"],
+                    TasklistColumnLabels.TASK_NUMBER: row["Issue ID"],
+                    ColumnLabelSpecifiers.EFFORT_INDICATOR: (
+                        0.0
+                        if pd.isna(row["Time Estimate"])
+                        else row["Time Estimate"] / SECONDS_PER_WORKDAY
+                    ),
+                    ColumnLabelSpecifiers.PRIORITY_INDICATOR: priority,
+                    ColumnLabelSpecifiers.CONSTRAINT_INDICATOR: "",
+                }
+            )
+        columns = [
+            *TasklistColumnLabels.all_values(),
+            ColumnLabelSpecifiers.EFFORT_INDICATOR,
+            ColumnLabelSpecifiers.PRIORITY_INDICATOR,
+            ColumnLabelSpecifiers.CONSTRAINT_INDICATOR,
+        ]
+        tasklist = pd.DataFrame(rows, columns=columns)
+        tasklist = tasklist.sort_values(
+            by=[TasklistColumnLabels.TASK_GROUP_IDX, ColumnLabelSpecifiers.PRIORITY_INDICATOR],
+            ascending=[True, False],
+            kind="stable",
+        ).reset_index(drop=True)
+        return PlanningData(taskgroups, tasklist)

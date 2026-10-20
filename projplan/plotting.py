@@ -3,328 +3,368 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
+"""Plot the resources and the milestones of a scenario as a roadmap."""
+
+from __future__ import annotations
+
 import datetime as dt
-import numpy as np
-import pandas as pd
-import re
 import math
 import pathlib as pl
-import os
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
+import numpy as np
+import pandas as pd
 from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
-from projplan.scenario import Scenario, Roadmap
-from projplan import TaskgroupColumnLabels
+from projplan.labels import TaskgroupColumnLabels
+from projplan.scenario import Roadmap, Scenario
 
-class RoadmapPlot(object):
-    EXPORT_FILE_EXTENSION = 'png'
+_VERSION_PATTERN = re.compile(r"v([1-9]\d*)\.(\d+)\.0")
+_SAFE_NAME = re.compile(r"[\w.-]+")
+_UNDETERMINED = "undetermined"
+EXPORT_FILE_EXTENSION = "png"
 
-    def __init__(self, *args, **kwargs) -> None:
-        """
-        Parameters
-        ----------
-        path : Path in which the plots will be saved, defaults to current directory.
-        name : Plot name as str, if not set will generate a name from the scenarios.
-        scenarios : List of scenarios which should be included in the plot.
-        """
-        if "scenario" not in kwargs:
-            raise Exception("Please define the scenarios to print as a list")
-        self.scenario = kwargs.pop('scenario')
-        self._dateLookup = pd.DataFrame(self.scenario.roadmap.index)
-        self._kwargs = kwargs
 
+class ReleasingStep(NamedTuple):
+    """One follow-up label per release, e.g. the date a release goes to customers.
+
+    version_offset_base : Minor (patch for minor releases) version of the label's release.
+    patchlevel_offset   : Added to the patch level of the label.
+    delay               : Time between the previous label (or the release) and this label.
+    vert_line           : Whether to draw a vertical line at the label.
+    """
+
+    version_offset_base: int
+    patchlevel_offset: int
+    delay: pd.DateOffset | pd.Timedelta
+    vert_line: bool
+
+
+@dataclass
+class Milestone:
+    x: int
+    y: float
+    label: str
+    vert_line: bool
+    position: int
+
+
+def sanitize_file_name(name: str) -> str:
+    """Turn a scenario name into a file name: ``"Base 0.5FTE"`` -> ``"base-0.5fte"``."""
+    return re.sub(r"[^\w.-]+", "-", name.strip()).strip("-.").lower() or "roadmap"
+
+
+@dataclass
+class RoadmapPlot:
+    """Draw a scenario as stacked area chart of the FTEs with the milestones below.
+
+    Attributes
+    ----------
+    scenario                : The scenario to plot, it must have been scheduled.
+    path                    : Directory the plot is saved in, defaults to the current directory.
+    name                    : File name (without extension), defaults to the scenario name.
+    tick_freq               : pandas frequency of the x ticks, defaults to quarter ends.
+    plot_width, plot_height : Figure size in inches.
+    dpi                     : Resolution of the figure.
+    start_date, end_date    : Visible range, defaults to the timeline of the scenario.
+    stacked_milestones      : Number of milestone label rows per resource pool.
+    milestone_vert_spacing  : Height of a milestone label row in FTEs.
+    ylabel_offset           : Distance of the FTE label from the y axis (in days).
+    y_milestone_offset      : Distance of the milestone row names from the y axis (in days).
+    ytick_interval          : Distance between y ticks.
+    show_releasing          : :class:`ReleasingStep` s to show for every ``vX.Y.0`` milestone.
+    rolling_releases        : Interval of further major releases, derived from the last release.
+    extra_milestone_slots   : Empty milestone rows to reserve below the plot.
+    project_roadmaps        : Further roadmaps drawn as milestone rows.
+    scenario_roadmaps       : Further scenarios whose milestones are drawn as milestone rows.
+    """
+
+    scenario: Scenario
+    path: pl.Path | str | None = None
+    name: str | None = None
+    tick_freq: str = "QE"
+    plot_width: float = 25
+    plot_height: float = 6
+    dpi: int = 100
+    start_date: str | dt.date | pd.Timestamp | None = None
+    end_date: str | dt.date | pd.Timestamp | None = None
+    stacked_milestones: int = 4
+    milestone_vert_spacing: float = 1
+    ylabel_offset: int = 30
+    y_milestone_offset: int = 10
+    ytick_interval: int = 2
+    show_releasing: Sequence[ReleasingStep | tuple[int, int, pd.DateOffset, bool]] = ()
+    rolling_releases: pd.DateOffset | None = None
+    extra_milestone_slots: int = 0
+    project_roadmaps: Sequence[Roadmap] = field(default_factory=list)
+    scenario_roadmaps: Sequence[Scenario] = field(default_factory=list)
+    figure: Figure | None = field(default=None, init=False, repr=False)
+    axes: Axes | None = field(default=None, init=False, repr=False)
+
+    # -- derived settings ------------------------------------------------------------------
 
     @property
-    def path(self) -> pl.Path:
-        if not hasattr(self, '_path'):
-            self._path = self._kwargs.pop('path', pl.Path(os.getcwd()))
-        self._path.mkdir(parents=True, exist_ok=True)
-        return self._path
+    def directory(self) -> pl.Path:
+        return pl.Path.cwd() if self.path is None else pl.Path(self.path)
 
     @property
-    def name(self) -> str:
-        return self._kwargs.get('name', self.scenario.name.replace(' ', '-').lower())
-
-    @name.setter
-    def name(self, value: str) -> None:
-        self._name = value
-        
-    @property
-    def filename(self) -> str:
-        return self.name  + '.' + RoadmapPlot.EXPORT_FILE_EXTENSION
+    def file_name(self) -> str:
+        """Name of the plot file, without directory."""
+        stem = sanitize_file_name(self.scenario.name) if self.name is None else self.name
+        if not _SAFE_NAME.fullmatch(stem) or stem in {".", ".."}:
+            raise ValueError(
+                f"Invalid plot name {stem!r}: use letters, digits, '_', '-' and '.' only."
+            )
+        return f"{stem}.{EXPORT_FILE_EXTENSION}"
 
     @property
     def filepath(self) -> pl.Path:
-        return self.path.joinpath(self.filename)
+        return self.directory / self.file_name
 
     @property
-    def tickFreq(self) -> str:
-        return self._kwargs.get('tickFreq', 'QE')
-
-    @tickFreq.setter
-    def tickFreq(self, value: str) -> None:
-        self._kwargs['tickFreq'] = value
+    def _start(self) -> pd.Timestamp:
+        return pd.Timestamp(
+            self.scenario.timeline_start if self.start_date is None else self.start_date
+        )
 
     @property
-    def plotwidth(self) -> str:
-        return self._kwargs.get('plotwidth', 25)
-
-    @plotwidth.setter
-    def plotwidth(self, value: int) -> None:
-        self._kwargs['plotwidth'] = value
+    def _end(self) -> pd.Timestamp:
+        return pd.Timestamp(self.scenario.timeline_end if self.end_date is None else self.end_date)
 
     @property
-    def plotheight(self) -> str:
-        return self._kwargs.get('plotheight', 6)
-
-    @plotheight.setter
-    def plotheight(self, value: int) -> None:
-        self._kwargs['plotheight'] = value
-
-    @property
-    def dpi(self) -> int:
-        return self._kwargs.get('dpi', 100)
-
-    @dpi.setter
-    def dpi(self, value: int) -> None:
-        self._kwargs['dpi'] = value
+    def num_milestone_rps(self) -> int:
+        """Number of milestone rows below the x axis."""
+        scenarios = [self.scenario, *self.scenario_roadmaps]
+        return (
+            sum(len(scenario.resource_pools_with_tasks) for scenario in scenarios)
+            + self.extra_milestone_slots
+            + len(self.project_roadmaps)
+        )
 
     @property
-    def startDate(self) -> str:
-        return self._kwargs.get('startDate', self.scenario.timelineStart)
-
-    @startDate.setter
-    def startDate(self, value: dt.datetime) -> None:
-        self._kwargs['startDate'] = value
+    def milestone_vert_space(self) -> float:
+        return self.stacked_milestones * self.milestone_vert_spacing
 
     @property
-    def endDate(self) -> str:
-        return self._kwargs.get('endDate', self.scenario.timelineEnd)
-
-    @endDate.setter
-    def endDate(self, value: dt.datetime) -> None:
-        self._kwargs['endDate'] = value
+    def y_max(self) -> float:
+        return float(self.scenario.roadmap.sum(axis=1).max())
 
     @property
-    def stackedMilestones(self) -> int:
-        return self._kwargs.get('stackedMilestones', 4)
+    def y_min(self) -> float:
+        return -(self.num_milestone_rps * self.milestone_vert_space)
 
-    @stackedMilestones.setter
-    def stackedMilestones(self, value: int) -> None:
-        self._kwargs['stackedMilestones'] = value
+    # -- helpers ---------------------------------------------------------------------------
 
-    @property
-    def milestoneVertSpacing(self) -> int:
-        return self._kwargs.get('milestoneVertSpacing', 1)
+    def date_to_idx(self, date: str | dt.date | pd.Timestamp) -> int:
+        """Position of ``date`` on the x axis (days since the start of the timeline)."""
+        timestamp = pd.Timestamp(date).normalize()
+        try:
+            return int(self.scenario.roadmap.index.get_loc(timestamp))  # type: ignore[arg-type]
+        except KeyError:
+            raise ValueError(
+                f"Date {timestamp:%Y-%m-%d} is outside the timeline of "
+                f"scenario {self.scenario.name!r}."
+            ) from None
 
-    @milestoneVertSpacing.setter
-    def milestoneVertSpacing(self, value: int) -> None:
-        self._kwargs['milestoneVertSpacing'] = value
+    def _generate_ticks(self) -> tuple[list[int], list[str]]:
+        ticks = pd.date_range(start=self._start, end=self._end, freq=self.tick_freq)
+        indices = [0, *[self.date_to_idx(tick) for tick in ticks]]
+        labels = ["", *[f"Q{tick.quarter}-{tick:%y}" for tick in ticks]]
+        return indices, labels
 
-    @property
-    def ylabelOffset(self) -> int:
-        return self._kwargs.get('ylabelOffset', 30)
+    # -- plotting --------------------------------------------------------------------------
 
-    @property
-    def yMilestoneOffset(self) -> int:
-        return self._kwargs.get('ylabelOffset', 10)
+    def plot(self, save: bool = False) -> Figure:
+        """Draw the roadmap, optionally save it to :attr:`filepath`, and return the figure."""
+        scenario = self.scenario
+        x_start, x_end = self.date_to_idx(self._start), self.date_to_idx(self._end)
+        to_plot = scenario.roadmap.set_axis(
+            [rp.label for rp in scenario.resource_pools], axis=1
+        ).reset_index(drop=True)
 
-    @ylabelOffset.setter
-    def ylabelOffset(self, value: int) -> None:
-        self._kwargs['ylabelOffset'] = value
+        self.figure, self.axes = plt.subplots(
+            1, 1, sharex=True, figsize=(self.plot_width, self.plot_height), dpi=self.dpi
+        )
+        axes = self.axes
+        to_plot.plot.area(cmap=scenario.colormap, ax=axes)
+        axes.legend(bbox_to_anchor=(1, 1), loc="upper left", fontsize=15)
+        axes.set_xlim((x_start, x_end))
 
-    @property
-    def ytickinterval(self) -> int:
-        return self._kwargs.get('ytickinterval', 2)
-
-    @ytickinterval.setter
-    def ytickinterval(self, value: int) -> None:
-        self._kwargs['ytickinterval'] = value
-
-    @property
-    def showReleasing(self) -> str:
-        return self._kwargs.get('showReleasing', [])
-
-    @showReleasing.setter
-    def showReleasing(self, value: list[tuple[int, dt.datetime, bool]]) -> None:
-        self._kwargs['showReleasing'] = value
-
-    @property
-    def rollingReleases(self) -> pd.DateOffset:
-        return self._kwargs.get('rollingReleases', None)
-
-    @rollingReleases.setter
-    def rollingReleases(self, value: dt.datetime) -> None:
-        self._kwargs['rollingReleases'] = value
-
-    @property
-    def extraMilestoneSlots(self) -> int:
-        return self._kwargs.get('extraMilestoneSlots', 0)
-
-    @extraMilestoneSlots.setter
-    def extraMilestoneSlots(self, value: int) -> None:
-        self._kwargs['extraMilestoneSlots'] = value
-
-    @property
-    def numMilestoneRPs(self) -> int:
-        return len(self.scenario.resourcePoolsWithTasks) + self.extraMilestoneSlots + len(self.projectRoadmaps) + len(self.scenarioRoadmaps)
-
-    @property
-    def milestoneVertSpace(self) -> int | float:
-        return self.stackedMilestones * self.milestoneVertSpacing
-
-    @property
-    def yMax(self) -> int | float:
-        return self.scenario.roadmap.sum(axis=1).max()
-
-    @property
-    def yMin(self) -> int | float:
-        return -(self.numMilestoneRPs * self.milestoneVertSpace)
-
-    @property
-    def projectRoadmaps(self) -> list[Roadmap]:
-        return self._kwargs.get('projectRoadmaps', [])
-
-    @property
-    def scenarioRoadmaps(self) -> list[Scenario]:
-        return self._kwargs.get('scenarioRoadmaps', [])
-
-    def dateToIdx(self, date: dt.datetime) -> int:
-        return self._dateLookup[self._dateLookup[0] == date].index[0]
-
-    def _generateTicks(self, startDate, endDate):
-        if type(startDate) != str:
-            startDate = startDate.strftime('%Y-%m-%d')
-        if type(endDate) != str:
-            endDate = endDate.strftime('%Y-%m-%d')
-        _genTicks = pd.date_range(start=startDate, end=endDate, freq=self.tickFreq)
-        _genLabels  = [self.scenario.roadmap.index[self.scenario.roadmap.index == tick].to_period(self.tickFreq.replace('E', '')) for tick in _genTicks]
-        return {
-            'idx': [0]  + [self.dateToIdx(tick) for tick in _genTicks],
-            'lbl': [''] + [str(lbl.strftime('Q%q-%y')[0]) for lbl in _genLabels]
-        }
-
-    def plot(self, save: bool = False, dir: str | pl.Path = '') -> None:
-        roadMapToPlot = self.scenario.roadmap.set_axis([rp.label for rp in self.scenario.resourcePools], axis=1).reset_index(drop=True)
-
-        #self.figure = plt.figure(figsize=(plotwidth, plotheight), dpi=dpi);
-        self.figure, self.axes = plt.subplots(1, 1, sharex=True, figsize=(self.plotwidth, self.plotheight), dpi=self.dpi)
-        roadMapToPlot.plot.area(cmap=self.scenario.colormap, ax=self.axes);
-        self.axes.legend(bbox_to_anchor=(1,1), loc="upper left", fontsize=15);
-        self.axes.set_xlim([self.dateToIdx(self.startDate), self.dateToIdx(self.endDate)]);
-
-        # Ticks
-        ticks = self._generateTicks(self.startDate, self.endDate)
-        self.axes.set_xticks(minor=False, ticks=ticks['idx'], labels=ticks['lbl'], fontsize=15);
+        indices, labels = self._generate_ticks()
+        axes.set_xticks(ticks=indices, labels=labels, fontsize=15)
 
         # Draw horizontal separating lines
-        for idx in range(self.numMilestoneRPs):
-            milestoneRange = [0 - (idx * self.milestoneVertSpace)]
-            self.axes.hlines(xmin=self.dateToIdx(self.startDate), xmax=self.dateToIdx(self.endDate),
-                        y=milestoneRange, colors='black', linewidths=0.25, linestyles='dashed')
+        for idx in range(self.num_milestone_rps):
+            axes.hlines(
+                xmin=x_start,
+                xmax=x_end,
+                y=[-idx * self.milestone_vert_space],
+                colors="black",
+                linewidths=0.25,
+                linestyles="dashed",
+            )
 
-        # Draw milestones for the scenario
-        allScenarios = [self.scenario] + self.scenarioRoadmaps
-        idx = 0
-        for scenario in allScenarios:
-            for milestoneRpName in scenario.resourcePoolsWithTasks:
-                rp = scenario.resourcePoolsDict[milestoneRpName]
-                self._plotMilestonesForRoadmap(scenario, idx, rp.nameDeadline, milestoneRpName, scenario.colordict[milestoneRpName], len(self.showReleasing) > 0)
-                idx = idx + 1
+        # Draw the milestones of all scenarios, then of the project roadmaps.
+        row = 0
+        for sc in [scenario, *self.scenario_roadmaps]:
+            for pool_name in sc.resource_pools_with_tasks:
+                rp = sc.resource_pools_dict[pool_name]
+                self._plot_milestones(
+                    sc,
+                    row,
+                    rp.name_deadline,
+                    pool_name,
+                    sc.colordict[pool_name],
+                    show_releasing=len(self.show_releasing) > 0,
+                )
+                row += 1
+        for roadmap in self.project_roadmaps:
+            self._plot_milestones(roadmap, row, roadmap.name, roadmap.name, roadmap.color, False)
+            row += 1
 
-        # Draw milestones for the project roadmaps
-        for idx, projectRoadmap in enumerate(self.projectRoadmaps):
-            self._plotMilestonesForRoadmap(projectRoadmap, idx+len(self.scenario.resourcePoolsWithTasks), projectRoadmap.name, projectRoadmap.name, projectRoadmap.color, False)
-
-        self.axes.hlines(xmin=self.dateToIdx(self.startDate), xmax=self.dateToIdx(self.endDate), y=0, colors='black', linewidths=0.75)
-        self.axes.set_ylim([self.yMin, self.yMax]);
-        self.axes.set_ylabel('')
-        yticks = list(range(0,math.ceil(self.yMax)+1,self.ytickinterval))
-        self.axes.set_yticks(minor=False, ticks=yticks, labels=yticks, fontsize=15)
-        self.axes.text(self.dateToIdx(self.startDate)-self.ylabelOffset, self.yMax/2, 'FTE', rotation=0, fontsize=25, verticalalignment='center', horizontalalignment='right')
+        axes.hlines(xmin=x_start, xmax=x_end, y=0, colors="black", linewidths=0.75)
+        axes.set_ylim((self.y_min, self.y_max))
+        axes.set_ylabel("")
+        yticks = list(range(0, math.ceil(self.y_max) + 1, self.ytick_interval))
+        axes.set_yticks(ticks=yticks, labels=[str(tick) for tick in yticks], fontsize=15)
+        axes.text(
+            x_start - self.ylabel_offset,
+            self.y_max / 2,
+            "FTE",
+            rotation=0,
+            fontsize=25,
+            verticalalignment="center",
+            horizontalalignment="right",
+        )
         if save:
-            exportpath = pl.Path(os.getcwd()).joinpath(dir)
-            exportpath.mkdir(parents=True, exist_ok=True)
-            self.figure.savefig(self.filepath)
+            self.save()
+        return self.figure
 
-    def _plotMilestonesForRoadmap(self, projectRoadmap: pd.DataFrame, milestoneRangeIdx, deadlineColName: str, milestoneRpName: str, color: str, showReleasing: bool):
-        milestoneRange = [0 - (milestoneRangeIdx * self.milestoneVertSpace)]
-        milestoneRange.append(milestoneRange[0] - self.milestoneVertSpace)
+    def save(self) -> pl.Path:
+        """Save the plotted figure to :attr:`filepath` and return the path."""
+        if self.figure is None:
+            raise RuntimeError("Call plot() before save().")
+        directory = self.directory
+        directory.mkdir(parents=True, exist_ok=True)
+        filepath = self.filepath
+        if filepath.resolve().parent != directory.resolve():  # defence in depth
+            raise ValueError(f"Refusing to write outside of {str(directory)!r}.")
+        self.figure.savefig(filepath)
+        return filepath
 
-        milestoneGrid = [milestoneRange[0] - self.milestoneVertSpacing * 0.5 - self.milestoneVertSpacing*idx for idx in range(self.stackedMilestones)]
-        milestones = self._getMilestoneParameters(projectRoadmap.taskgroups, deadlineColName, milestoneGrid, showReleasing)
-        # Draw Milestones labels on timeline
-        for idx, milestone in milestones.iterrows():
-            if milestone['x'] == '':
-                continue
-            self.axes.scatter(x=milestone['x'], y=milestone['y'], marker="D", color=color);
-            self.axes.annotate(milestone['label'],
-                        xy=(milestone['x'],milestone['y']),
-                        xytext=(10, np.sign(milestone['y'])*3),
-                        textcoords="offset points", horizontalalignment="left",
-                        verticalalignment="center",
-                        fontsize=15)
-            if milestone['vertline'] and projectRoadmap.vertLines:
-                # Draw vertical lines for milestones
-                self.axes.vlines(milestone['x'], self.yMin, self.yMax, color='white', linestyles='solid')  # White background line
-                self.axes.vlines(milestone['x'], self.yMin, self.yMax, color=color, linestyles='dashed')  # Colour inidicator line.
-        self.axes.text(self.dateToIdx(self.startDate)-self.yMilestoneOffset, (milestoneRange[1] - milestoneRange[0])/2+milestoneRange[0], milestoneRpName, rotation=0, fontsize=15, verticalalignment='center', horizontalalignment='right')
+    def _plot_milestones(
+        self,
+        roadmap: Roadmap,
+        row: int,
+        deadline_col: str,
+        row_name: str,
+        color: str,
+        show_releasing: bool,
+    ) -> None:
+        if self.axes is None:
+            raise RuntimeError("Call plot() to draw milestones.")
+        axes = self.axes
+        row_top = -(row * self.milestone_vert_space)
+        row_bottom = row_top - self.milestone_vert_space
+        grid = [
+            row_top - self.milestone_vert_spacing * 0.5 - self.milestone_vert_spacing * idx
+            for idx in range(self.stacked_milestones)
+        ]
+        for milestone in self._milestone_parameters(
+            roadmap.taskgroups, deadline_col, grid, show_releasing
+        ):
+            axes.scatter(x=milestone.x, y=milestone.y, marker="D", color=color)
+            axes.annotate(
+                milestone.label,
+                xy=(milestone.x, milestone.y),
+                xytext=(10, np.sign(milestone.y) * 3),
+                textcoords="offset points",
+                horizontalalignment="left",
+                verticalalignment="center",
+                fontsize=15,
+            )
+            if milestone.vert_line and roadmap.vert_lines:
+                # White background line below the dashed colour indicator line.
+                axes.vlines(milestone.x, self.y_min, self.y_max, color="white", linestyles="solid")
+                axes.vlines(milestone.x, self.y_min, self.y_max, color=color, linestyles="dashed")
+        axes.text(
+            self.date_to_idx(self._start) - self.y_milestone_offset,
+            (row_bottom - row_top) / 2 + row_top,
+            row_name,
+            rotation=0,
+            fontsize=15,
+            verticalalignment="center",
+            horizontalalignment="right",
+        )
 
-    def _getMilestoneParameters(self, taskGroups: pd.DataFrame, deadlineColName: str, milestoneGrid: list[int|float], showReleasing: bool) -> pd.DataFrame:
-        milestones = {'x':[], 'y':[], 'label':[], 'vertline':[], 'position':[]}
-        milestoneDefs = taskGroups.copy(deep=True)
-        if self.rollingReleases is not None:
-            milestoneDate = milestoneDefs.iloc[-2][deadlineColName] + self.rollingReleases
-            currentRelease = [int(num) for num in re.findall('\d+', milestoneDefs.iloc[-2][TaskgroupColumnLabels.GROUNAME])]
-            currentRelease[0] = currentRelease[0] + 1
-            # TODO PMi fugly....
-            while milestoneDate < self.endDate:
-                milestoneDefs.loc[len(milestoneDefs)] = {TaskgroupColumnLabels.GROUNAME: "v{}.{}.{}".format(str(currentRelease[0]), str(currentRelease[1]), str(currentRelease[2])), deadlineColName: milestoneDate}
-                milestoneDate = milestoneDate + self.rollingReleases
-                currentRelease[0] = currentRelease[0] + 1
+    def _rolling_release_entries(
+        self, entries: list[tuple[str, pd.Timestamp]]
+    ) -> list[tuple[str, pd.Timestamp]]:
+        """Extend the milestones by future major releases every ``rolling_releases``."""
+        if self.rolling_releases is None or len(entries) < 2:
+            return entries
+        # The last milestone is the backlog, the one before it the latest release.
+        last_name, last_date = entries[-2]
+        numbers = [int(num) for num in re.findall(r"\d+", last_name)]
+        if len(numbers) < 3:
+            raise ValueError(f"Cannot derive rolling releases from milestone {last_name!r}.")
+        extended = list(entries)
+        date = last_date + self.rolling_releases
+        while date < self._end:
+            numbers[0] += 1
+            extended.append((f"v{numbers[0]}.{numbers[1]}.{numbers[2]}", date))
+            date = date + self.rolling_releases
+        return extended
 
-        # TODO PMi: there is a need for a version class to control version upgrades with rules
-        for _, row in milestoneDefs.iterrows():
-            if row[deadlineColName] == '':
-                continue
-            if showReleasing and re.match('v[1-9]\d*.\d+.0', row['Name']):
-                releaseDate = row[deadlineColName]
-                versionNumbers = [int(num) for num in re.findall('\d+', row[TaskgroupColumnLabels.GROUNAME])]
-                for labelLevel, (versionOffsetBase, patchlevelOffset, delay, vertLine) in enumerate(self.showReleasing):
-                    releaseDate = releaseDate + delay
+    def _milestone_parameters(
+        self,
+        taskgroups: pd.DataFrame,
+        deadline_col: str,
+        grid: list[float],
+        show_releasing: bool,
+    ) -> list[Milestone]:
+        entries = [
+            (str(row[TaskgroupColumnLabels.GROUP_NAME]), pd.Timestamp(row[deadline_col]))
+            for _, row in taskgroups.iterrows()
+            if not (isinstance(row[deadline_col], str) and row[deadline_col] == "")
+            and not pd.isna(row[deadline_col])
+        ]
+        entries = self._rolling_release_entries(entries)
 
-                    if ((versionOffsetBase != 0) or (patchlevelOffset != 0)):
-                        if versionNumbers[1] == 0:
-                            # Increasing major version
-                            major      = versionNumbers[0] - 1
-                            minor      = versionOffsetBase
-                            patchlevel = 0
-                        else:
-                            # Increasing minor version
-                            major      = versionNumbers[0]
-                            minor      = versionNumbers[1] - 1
-                            patchlevel = versionOffsetBase
+        milestones: list[Milestone] = []
+        for name, date in entries:
+            release = _VERSION_PATTERN.fullmatch(name)
+            if show_releasing and release:
+                major, minor = int(release.group(1)), int(release.group(2))
+                release_date = date
+                for level, step in enumerate(self.show_releasing):
+                    base, patch_offset, delay, vert_line = step
+                    release_date = release_date + delay
+                    if base != 0 or patch_offset != 0:
+                        if minor == 0:  # increasing major version
+                            label_version = (major - 1, base, 0)
+                        else:  # increasing minor version
+                            label_version = (major, minor - 1, base)
                     else:
-                        major = versionNumbers[0]
-                        minor = versionNumbers[1]
-                        patchlevel = versionOffsetBase
-                    newVersionString = "v{}.{}.{}".format(str(major), str(minor), str(patchlevel + patchlevelOffset))
-                    milestones['label'].append(newVersionString)
-                    milestones['vertline'].append(vertLine)
-                    milestones['position'].append(labelLevel)
-                    milestones['x'].append(self.dateToIdx(releaseDate))
-                    milestones['y'].append(milestoneGrid[milestones['position'][-1]])
-            elif re.match('undetermined', row['Name']):
-                # Do not plot the undetermined milestone (this is the backlog and most likely nobody cares how much is in the backlog)
-                pass
+                        label_version = (major, minor, base)
+                    label = "v{}.{}.{}".format(*label_version[:2], label_version[2] + patch_offset)
+                    milestones.append(
+                        Milestone(
+                            self.date_to_idx(release_date), grid[level], label, vert_line, level
+                        )
+                    )
+            elif name.startswith(_UNDETERMINED):
+                # Do not plot the undetermined milestone (this is the backlog and most likely
+                # nobody cares how much is in the backlog)
+                continue
             else:
-                if len(milestones['position']) == 0:
-                    lastLabelLevel = -1
-                else:
-                    lastLabelLevel = milestones['position'][-1]
-                milestones['label'].append(row[TaskgroupColumnLabels.GROUNAME])
-                milestones['vertline'].append(True)
-                milestones['position'].append((lastLabelLevel + 1) % len(milestoneGrid))
-                milestones['x'].append(self.dateToIdx(row[deadlineColName]))
-                milestones['y'].append(milestoneGrid[milestones['position'][-1]])
-        return pd.DataFrame(milestones)
+                position = (milestones[-1].position + 1) % len(grid) if milestones else 0
+                milestones.append(
+                    Milestone(self.date_to_idx(date), grid[position], name, True, position)
+                )
+        return milestones

@@ -1,0 +1,9 @@
+Title,Issue ID,Milestone,Labels,Time Estimate
+Setup CI,1,v1.0.0,priority::high,28800
+Write parser,2,v1.0.0,priority::low,57600
+Design schema,3,v1.0.0,priority::high,28800
+Add plotting,4,v1.1.0,priority::medium,86400
+Docs,5,v1.1.0,"bug,priority::low",14400
+Backlog idea,6,,,28800
+Another idea,7,,priority::medium,28800
+Release 2,8,v2.0.0,priority::high,57600

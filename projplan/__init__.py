@@ -3,31 +3,26 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
-import importlib
-import re
+"""Generate project plans and roadmap plots from work package estimates."""
 
 from .__version__ import __version__
+from .labels import (
+    ColumnLabelSpecifiers,
+    ConstantsGroup,
+    SearchRegex,
+    TaskgroupColumnLabels,
+    TasklistColumnLabels,
+    column_name,
+    split_column_name,
+)
 
-class ConstantsGroup():
-    @classmethod
-    def allConstantDict(cls):
-        return {name: getattr(cls, name) for name in dir(cls) if re.match('[A-Z]+[A-Z0-9_]+', name) is not None}
-
-class ColumnLabelSpecifiers(ConstantsGroup):
-    CONSTRAINTINDICATOR = 'constraint'
-    DEADLINEINDICATOR   = 'deadline'
-    EFFORTINDICATOR     = 'effort'
-    PRIORITYINDICATOR   = 'priority'
-
-class TasklistColumnLabels(ConstantsGroup):
-    __slots__ = ()
-    TASKNUMBER     = 'Number'
-    TASKNAME       = 'Name'
-    TASKGROUPIDX   = 'Groupindex'
-
-class TaskgroupColumnLabels(ConstantsGroup):
-    __slots__ = ()
-    GROUNAME       = 'Name'
-
-__all__ = ("__version__", "TasklistColumnLabels", "TaskgroupColumnLabels")
-
+__all__ = (
+    "ColumnLabelSpecifiers",
+    "ConstantsGroup",
+    "SearchRegex",
+    "TaskgroupColumnLabels",
+    "TasklistColumnLabels",
+    "__version__",
+    "column_name",
+    "split_column_name",
+)
