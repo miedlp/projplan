@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "projplan"
+dynamic = ["version"]
+description = "Generate project roadmaps from work package estimates and available resources."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "EUPL-1.2"
+license-files = ["LICENSE"]
+authors = [{ name = "Philipp Miedl" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "pandas>=2.2",
+]
+
+[dependency-groups]
+dev = [
+    "bandit>=1.7",
+    "mypy>=1.10",
+    "pandas-stubs>=2.2",
+    "pip-audit>=2.7",
+    "pytest>=8",
+    "pytest-cov>=5",
+    "ruff>=0.6",
+    "twine>=5",
+]
+
+[tool.hatch.version]
+path = "projplan/__version__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["projplan"]
+
+[tool.hatch.build.targets.sdist]
+include = ["projplan", "tests", "docs", "example", "README.md", "LICENSE"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "B", "UP", "SIM", "C4", "PD", "NPY", "S", "RUF"]
+ignore = ["PD901"]  # `df` is a perfectly fine name
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["projplan"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --cov=projplan --cov-report=term-missing"
+filterwarnings = ["error"]
+
+[tool.coverage.report]
+fail_under = 80
