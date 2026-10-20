@@ -40,7 +40,7 @@ from projplan.plotting import RoadmapPlot
 from projplan.resources import ResourcePool
 from projplan.scenario import Scenario
 
-dev = ResourcePool("Dev", init_params=1.5, color="#004494")   # 1.5 FTEs
+dev = ResourcePool("Dev", init_params=1.5, color="#004494")  # 1.5 FTEs
 scenario = Scenario(
     "Release plan",
     planning_file_path="plan.csv",
@@ -50,10 +50,10 @@ scenario = Scenario(
 )
 scenario.schedule_tasks()
 
-print(scenario.tasklist)     # one deadline per task in the column "Dev-deadline"
-print(scenario.taskgroups)   # one deadline per milestone
+print(scenario.tasklist)  # one deadline per task in the column "Dev-deadline"
+print(scenario.taskgroups)  # one deadline per milestone
 
-RoadmapPlot(scenario, path=pl.Path("figures")).plot(save=True)   # figures/release-plan.png
+RoadmapPlot(scenario, path=pl.Path("figures")).plot(save=True)  # figures/release-plan.png
 ```
 
 A larger, runnable example based on a requirement list is in
@@ -123,11 +123,11 @@ See [`example/mrd.csv`](../example/mrd.csv).
 ```python
 ResourcePool(
     "Dev",
-    label="Developers",              # legend entry, defaults to the name
-    init_params=[                    # FTEs over time ...
+    label="Developers",  # legend entry, defaults to the name
+    init_params=[  # FTEs over time ...
         (None, "2024-12-31", 1.0, 2.0, 1.0),
         ("2025-01-01", None, 1.0, 4.0, 1.0),
-    ],                               # ... or just a number for a constant number of FTEs
+    ],  # ... or just a number for a constant number of FTEs
     color="#6ab023",
 )
 ```
@@ -153,8 +153,8 @@ Scenario(
     planning_file_path="plan.csv",
     planning_file_backend=CsvRaw,
     resource_pools=[...],
-    resource_pools_with_tasks=["Dev"],   # pools of the file; usually found automatically
-    max_resources=10,                    # see below
+    resource_pools_with_tasks=["Dev"],  # pools of the file; usually found automatically
+    max_resources=10,  # see below
     timeline_start="2024-01-01",
     timeline_end="2030-12-31",
 )
@@ -189,14 +189,17 @@ RoadmapPlot(scenario, project_roadmaps=[customer])
 ```python
 plot = RoadmapPlot(
     scenario,
-    path="figures",               # directory, created if needed; default: current directory
-    name="my-plot",               # file name without extension; default from the scenario name
-    start_date="2024-01-01", end_date="2028-12-31",   # visible range, default: the timeline
-    tick_freq="2QE",              # every second quarter end
-    plot_width=20, plot_height=6, dpi=100,
+    path="figures",  # directory, created if needed; default: current directory
+    name="my-plot",  # file name without extension; default from the scenario name
+    start_date="2024-01-01",
+    end_date="2028-12-31",  # visible range, default: the timeline
+    tick_freq="2QE",  # every second quarter end
+    plot_width=20,
+    plot_height=6,
+    dpi=100,
 )
-figure = plot.plot()              # returns the matplotlib figure
-plot.save()                       # figures/my-plot.png, or plot.plot(save=True)
+figure = plot.plot()  # returns the matplotlib figure
+plot.save()  # figures/my-plot.png, or plot.plot(save=True)
 ```
 
 Further options: `stacked_milestones`, `milestone_vert_spacing`, `ylabel_offset`,
@@ -215,10 +218,10 @@ docstring of `RoadmapPlot`.
   RoadmapPlot(
       scenario,
       show_releasing=[
-          ReleasingStep(0, 0, pd.DateOffset(days=0), True),    # the release itself
+          ReleasingStep(0, 0, pd.DateOffset(days=0), True),  # the release itself
           ReleasingStep(1, 0, pd.DateOffset(weeks=6), False),  # the first patch, 6 weeks later
       ],
-      rolling_releases=pd.DateOffset(months=6),   # a major release every 6 months after the last
+      rolling_releases=pd.DateOffset(months=6),  # a major release every 6 months after the last
   )
   ```
 
