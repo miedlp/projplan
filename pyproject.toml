@@ -54,7 +54,6 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "B", "UP", "SIM", "C4", "PD", "NPY", "S", "RUF"]
-ignore = ["PD901"]  # `df` is a perfectly fine name
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101"]
