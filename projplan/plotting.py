@@ -17,7 +17,6 @@ from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
-from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
@@ -187,9 +186,10 @@ class RoadmapPlot:
             [rp.label for rp in scenario.resource_pools], axis=1
         ).reset_index(drop=True)
 
-        self.figure, self.axes = plt.subplots(
-            1, 1, sharex=True, figsize=(self.plot_width, self.plot_height), dpi=self.dpi
-        )
+        # Not created through pyplot: the figure does not outlive the plot object and can be
+        # embedded into a GUI as well as saved to a file.
+        self.figure = Figure(figsize=(self.plot_width, self.plot_height), dpi=self.dpi)
+        self.axes = self.figure.subplots(1, 1)
         axes = self.axes
         to_plot.plot.area(cmap=scenario.colormap, ax=axes)
         axes.legend(bbox_to_anchor=(1, 1), loc="upper left", fontsize=15)

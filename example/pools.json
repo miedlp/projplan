@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "pools": [
+    {
+      "name": "Admin",
+      "color": "#dadada",
+      "resources": 1.0,
+      "efficiency": 1.0,
+      "parallelizability": 1.0,
+      "has_tasks": false,
+      "allocate_free_resources": false,
+      "spans": []
+    },
+    {
+      "name": "Proj1",
+      "color": "#004494",
+      "resources": 0.0,
+      "efficiency": 1.0,
+      "parallelizability": 1.0,
+      "has_tasks": true,
+      "allocate_free_resources": false,
+      "spans": [
+        {
+          "start": null,
+          "end": "2025-12-31",
+          "efficiency": 1.0,
+          "resources": 1.0,
+          "parallelizability": 1.0
+        },
+        {
+          "start": "2026-01-01",
+          "end": null,
+          "efficiency": 1.0,
+          "resources": 3.0,
+          "parallelizability": 1.0
+        }
+      ]
+    },
+    {
+      "name": "Proj2",
+      "color": "#6ab023",
+      "resources": 0.0,
+      "efficiency": 1.0,
+      "parallelizability": 1.0,
+      "has_tasks": true,
+      "allocate_free_resources": false,
+      "spans": [
+        {
+          "start": null,
+          "end": "2024-12-31",
+          "efficiency": 1.0,
+          "resources": 2.0,
+          "parallelizability": 1.0
+        },
+        {
+          "start": "2025-01-01",
+          "end": null,
+          "efficiency": 1.0,
+          "resources": 4.0,
+          "parallelizability": 1.0
+        }
+      ]
+    }
+  ]
+}
