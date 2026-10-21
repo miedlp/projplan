@@ -36,6 +36,9 @@ Points to check after the cleanup on the branch `cleanup/modernize`.
         not tried on Windows, macOS or Wayland).
   - [ ] The pool table edits one pool at a time in a dialog (no inline cell editing); check that
         this is acceptable.
+  - [ ] Editing a pool redraws an already shown plot automatically (quietly: problems only go to
+        the status line); edits of the file, timeline or *Max. FTEs* still need *Generate plot*.
+        Check that this split is what you want.
   - [ ] Plot export is always 25 x 6 inches, the window preview picks tick frequency and label
         offsets automatically (`projplan.gui.make_plot`); there is no way to set these in the GUI.
   - [ ] `projplan/gui.py` and `__main__.py` are excluded from the 80 % coverage threshold (GUI tests

@@ -67,12 +67,21 @@ def _float(text: str, what: str) -> float:
         raise ValueError(f"{what} must be a number.") from None
 
 
+SPAN_DEFAULTS = ("", "", "1", "1", "1")  # start, end, efficiency, FTEs, parallelizability
+
+
 class PoolDialog(tk.Toplevel):
-    """Modal dialog to edit one resource pool; ``result`` is the new spec or ``None``."""
+    """Modal dialog to edit one resource pool; ``result`` is the new spec or ``None``.
+
+    The time span list is edited through the five fields below it: selecting a span loads it
+    into the fields, *Update selected* writes it back and *Add as new* appends it. Input in
+    these fields that was not applied is never dropped silently, and neither are changes when
+    the dialog is cancelled.
+    """
 
     def __init__(self, parent: tk.Tk, spec: PoolSpec | None = None) -> None:
         super().__init__(parent)
-        self.title("Resource pool" if spec is None else f"Resource pool {spec.name}")
+        self.title("New resource pool" if spec is None else f"Resource pool {spec.name}")
         self.transient(parent)
         self.resizable(False, False)
         self.result: PoolSpec | None = None
@@ -88,6 +97,7 @@ class PoolDialog(tk.Toplevel):
         self.parallelizability = tk.StringVar(self, f"{spec.parallelizability:g}")
         self.has_tasks = tk.BooleanVar(self, spec.has_tasks)
         self.allocate = tk.BooleanVar(self, spec.allocate_free_resources)
+        self.constants_hint = tk.StringVar(self)
 
         frame = ttk.Frame(self, padding=10)
         frame.grid(sticky="nsew")
@@ -104,6 +114,7 @@ class PoolDialog(tk.Toplevel):
         self.color.trace_add("write", lambda *_: self._update_swatch())
         self._update_swatch()
 
+        self._constant_entries = []
         for row, (label, variable) in enumerate(
             [
                 ("FTEs", self.resources),
@@ -113,12 +124,12 @@ class PoolDialog(tk.Toplevel):
             start=2,
         ):
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w")
-            ttk.Entry(frame, textvariable=variable, width=10).grid(row=row, column=1, sticky="w")
-        ttk.Label(
-            frame,
-            text="These values apply every day, unless time spans are defined below.",
-            foreground="gray40",
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 8))
+            entry = ttk.Entry(frame, textvariable=variable, width=10)
+            entry.grid(row=row, column=1, sticky="w")
+            self._constant_entries.append(entry)
+        ttk.Label(frame, textvariable=self.constants_hint, foreground="gray40").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(2, 8)
+        )
 
         ttk.Checkbutton(
             frame, text="Works on the tasks of the planning file", variable=self.has_tasks
@@ -131,31 +142,51 @@ class PoolDialog(tk.Toplevel):
         spans_box.grid(row=8, column=0, columnspan=2, sticky="ew", pady=8)
         columns = ("start", "end", "efficiency", "resources", "parallelizability")
         headings = ("Start", "End", "Efficiency", "FTEs", "Parallel.")
-        self.span_tree = ttk.Treeview(spans_box, columns=columns, show="headings", height=4)
+        self.span_tree = ttk.Treeview(
+            spans_box, columns=columns, show="headings", height=4, selectmode="browse"
+        )
         for column, heading in zip(columns, headings, strict=True):
             self.span_tree.heading(column, text=heading)
             self.span_tree.column(column, width=85, anchor="center")
         self.span_tree.grid(row=0, column=0, columnspan=5, sticky="ew")
-        self._span_vars = [tk.StringVar(self, value) for value in ("", "", "1", "1", "1")]
-        for position, variable in enumerate(self._span_vars):
-            ttk.Entry(spans_box, textvariable=variable, width=11).grid(
-                row=1, column=position, pady=4
-            )
+        self.span_tree.bind("<<TreeviewSelect>>", lambda _event: self._load_selected_span())
+        ttk.Label(
+            spans_box,
+            text="Select a span to edit it, or fill in the fields for a new one:",
+            foreground="gray40",
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        self._span_vars = [tk.StringVar(self, value) for value in SPAN_DEFAULTS]
+        self._span_baseline = SPAN_DEFAULTS
+        for position, (variable, heading) in enumerate(zip(self._span_vars, headings, strict=True)):
+            field = ttk.Frame(spans_box)
+            field.grid(row=2, column=position, pady=2)
+            ttk.Label(field, text=heading, foreground="gray40").pack()
+            ttk.Entry(field, textvariable=variable, width=11).pack()
         ttk.Label(
             spans_box, text="Dates as YYYY-MM-DD, empty start or end: open.", foreground="gray40"
-        ).grid(row=2, column=0, columnspan=5, sticky="w")
-        ttk.Button(spans_box, text="Add span", command=self._add_span).grid(row=3, column=0, pady=4)
-        ttk.Button(spans_box, text="Remove selected", command=self._remove_span).grid(
-            row=3, column=1, columnspan=2, pady=4
+        ).grid(row=3, column=0, columnspan=5, sticky="w")
+        span_buttons = ttk.Frame(spans_box)
+        span_buttons.grid(row=4, column=0, columnspan=5, sticky="w", pady=4)
+        ttk.Button(span_buttons, text="Add as new", command=self._add_span).pack(side="left")
+        ttk.Button(span_buttons, text="Update selected", command=self._update_span).pack(
+            side="left", padx=4
+        )
+        ttk.Button(span_buttons, text="Remove selected", command=self._remove_span).pack(
+            side="left"
         )
         self._refresh_spans()
 
         buttons = ttk.Frame(frame)
         buttons.grid(row=9, column=0, columnspan=2, sticky="e")
         ttk.Button(buttons, text="OK", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="left")
-        self.bind("<Escape>", lambda _event: self.destroy())
+        ttk.Button(buttons, text="Cancel", command=self._cancel).pack(side="left")
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self.bind("<Return>", lambda _event: self._ok())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self._initial_state = self._form_state()
         self.grab_set()
+
+    # -- appearance ------------------------------------------------------------------------
 
     def _update_swatch(self) -> None:
         try:
@@ -168,20 +199,52 @@ class PoolDialog(tk.Toplevel):
         if chosen:
             self.color.set(chosen)
 
+    def _update_constants(self) -> None:
+        """The constant values only count while there are no time spans."""
+        if self._spans:
+            state = "disabled"
+            self.constants_hint.set("Not used: the time spans below define these values.")
+        else:
+            state = "normal"
+            self.constants_hint.set("These values apply every day. Time spans below override them.")
+        for entry in self._constant_entries:
+            entry.configure(state=state)
+
+    # -- time spans ------------------------------------------------------------------------
+
     def _refresh_spans(self) -> None:
         self.span_tree.delete(*self.span_tree.get_children())
         for span in self._spans:
-            self.span_tree.insert(
-                "",
-                "end",
-                values=(
-                    span.start or "",
-                    span.end or "",
-                    f"{span.efficiency:g}",
-                    f"{span.resources:g}",
-                    f"{span.parallelizability:g}",
-                ),
-            )
+            self.span_tree.insert("", "end", values=self._span_values(span))
+        self._update_constants()
+
+    @staticmethod
+    def _span_values(span: PoolSpan) -> tuple[str, str, str, str, str]:
+        return (
+            span.start or "",
+            span.end or "",
+            f"{span.efficiency:g}",
+            f"{span.resources:g}",
+            f"{span.parallelizability:g}",
+        )
+
+    def _set_span_fields(self, values: tuple[str, str, str, str, str]) -> None:
+        for variable, value in zip(self._span_vars, values, strict=True):
+            variable.set(value)
+        self._span_baseline = values
+
+    def _selected_span(self) -> int | None:
+        selection = self.span_tree.selection()
+        return self.span_tree.index(selection[0]) if selection else None
+
+    def _load_selected_span(self) -> None:
+        index = self._selected_span()
+        if index is not None:
+            self._set_span_fields(self._span_values(self._spans[index]))
+
+    def has_pending_span_input(self) -> bool:
+        """True if the span fields contain input that was not added or applied."""
+        return tuple(v.get() for v in self._span_vars) != self._span_baseline
 
     def read_span(self) -> PoolSpan:
         start, end, efficiency, resources, parallelizability = (v.get() for v in self._span_vars)
@@ -193,18 +256,39 @@ class PoolDialog(tk.Toplevel):
             parallelizability=_float(parallelizability, "Parallelizability"),
         )
 
-    def _add_span(self) -> None:
+    def _store_span(self, index: int | None) -> bool:
+        """Append (``index`` is ``None``) or replace a span from the fields; False on error."""
         try:
-            self._spans.append(self.read_span())
+            span = self.read_span()
         except ValueError as error:
             messagebox.showerror(APP_TITLE, str(error), parent=self)
-            return
+            return False
+        if index is None:
+            self._spans.append(span)
+        else:
+            self._spans[index] = span
         self._refresh_spans()
+        self._set_span_fields(SPAN_DEFAULTS)
+        return True
+
+    def _add_span(self) -> None:
+        self._store_span(None)
+
+    def _update_span(self) -> None:
+        index = self._selected_span()
+        if index is None:
+            messagebox.showinfo(APP_TITLE, "Select the span to update first.", parent=self)
+            return
+        self._store_span(index)
 
     def _remove_span(self) -> None:
-        for item in self.span_tree.selection():
-            del self._spans[self.span_tree.index(item)]
-        self._refresh_spans()
+        index = self._selected_span()
+        if index is not None:
+            del self._spans[index]
+            self._refresh_spans()
+            self._set_span_fields(SPAN_DEFAULTS)
+
+    # -- result ----------------------------------------------------------------------------
 
     def read_spec(self) -> PoolSpec:
         """Build the pool from the form, raises ``ValueError`` if it is invalid."""
@@ -219,11 +303,46 @@ class PoolDialog(tk.Toplevel):
             spans=list(self._spans),
         )
 
+    def _form_state(self) -> tuple[object, ...]:
+        return (
+            self.name.get(),
+            self.color.get(),
+            self.resources.get(),
+            self.efficiency.get(),
+            self.parallelizability.get(),
+            self.has_tasks.get(),
+            self.allocate.get(),
+            tuple(self._spans),
+        )
+
+    def is_dirty(self) -> bool:
+        """True if there are changes that closing the dialog would drop."""
+        return self._form_state() != self._initial_state or self.has_pending_span_input()
+
     def _ok(self) -> None:
+        if self.has_pending_span_input():
+            answer = messagebox.askyesnocancel(
+                APP_TITLE,
+                "The time span fields contain input that was not added to the list.\n\n"
+                "Yes: apply it (update the selected span, or add a new one)\n"
+                "No: ignore it\nCancel: go back",
+                parent=self,
+            )
+            if answer is None:
+                return
+            if answer and not self._store_span(self._selected_span()):
+                return
         try:
             self.result = self.read_spec()
         except ValueError as error:
             messagebox.showerror(APP_TITLE, str(error), parent=self)
+            return
+        self.destroy()
+
+    def _cancel(self) -> None:
+        if self.is_dirty() and not messagebox.askyesno(
+            APP_TITLE, "Discard your changes to this pool?", default="no", parent=self
+        ):
             return
         self.destroy()
 
@@ -383,6 +502,12 @@ class App:
         self.pools = list(pools)
         self.refresh_pools()
 
+    def _pools_changed(self, message: str) -> None:
+        """Report a change of the pool table and bring an already shown plot up to date."""
+        self.status.set(message)
+        if self.scenario is not None and self.generate(notify=False):
+            self.status.set(f"{message} Plot updated.")
+
     def _edit(self, spec: PoolSpec | None) -> PoolSpec | None:
         dialog = PoolDialog(self.root, spec)
         self.root.wait_window(dialog)
@@ -415,13 +540,15 @@ class App:
             self.show_error(str(error))
             return
         self._select(index)
+        self._pools_changed(f"Saved pool {pool.name}.")
 
     def remove_pool(self) -> None:
         index = self._selected()
         if index is not None:
-            del self.pools[index]
+            removed = self.pools.pop(index)
             self.refresh_pools()
             self._select(min(index, len(self.pools) - 1))
+            self._pools_changed(f"Removed pool {removed.name}.")
 
     def move_pool(self, offset: int) -> None:
         index = self._selected()
@@ -433,6 +560,7 @@ class App:
         )
         self.refresh_pools()
         self._select(index + offset)
+        self._pools_changed("Changed the order of the pools.")
 
     def import_pools(self, path: str | pl.Path) -> None:
         """Replace the pool table by the pools of a JSON file."""
@@ -441,7 +569,7 @@ class App:
         except (OSError, ValueError) as error:
             self.show_error(f"Cannot import {pl.Path(path).name}: {error}")
             return
-        self.status.set(f"Imported {len(self.pools)} pools from {pl.Path(path).name}.")
+        self._pools_changed(f"Imported {len(self.pools)} pools from {pl.Path(path).name}.")
 
     def export_pools(self, path: str | pl.Path) -> None:
         """Write the pool table to a JSON file."""
@@ -500,8 +628,12 @@ class App:
         scenario.schedule_tasks()
         return scenario
 
-    def generate(self) -> None:
-        """Schedule the scenario and show the roadmap plot."""
+    def generate(self, *, notify: bool = True) -> bool:
+        """Schedule the scenario and show the roadmap plot.
+
+        Returns whether it worked. With ``notify=False`` a problem is only written to the
+        status line instead of opening a message box (used for automatic updates).
+        """
         try:
             scenario = self.create_scenario()
             width, height = PREVIEW_PLOT_SIZE
@@ -510,8 +642,12 @@ class App:
             figure.set_layout_engine("tight")
         except Exception as error:
             logger.exception("Generating the plot failed")
-            self.show_error(f"{type(error).__name__}: {error}")
-            return
+            message = f"{type(error).__name__}: {error}"
+            if notify:
+                self.show_error(message)
+            else:
+                self.status.set(f"The plot was not updated. {message}")
+            return False
         self.scenario = scenario
         self._show_figure(figure)
         unscheduled = self._unscheduled_tasks(scenario)
@@ -519,6 +655,7 @@ class App:
             "Plot generated."
             + (f" {unscheduled} tasks do not fit into the timeline." if unscheduled else "")
         )
+        return True
 
     @staticmethod
     def _unscheduled_tasks(scenario: Scenario) -> int:

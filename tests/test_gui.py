@@ -212,6 +212,7 @@ def test_pool_dialog_spans(root, monkeypatch):
             variable.set(value)
         dialog._add_span()
         assert len(dialog.span_tree.get_children()) == 1
+        dialog._span_vars[0].set("2024-01-01")
         dialog._span_vars[1].set("2023-01-01")  # ends before it starts
         dialog._add_span()
         assert "before it starts" in errors[-1]
@@ -236,3 +237,221 @@ def test_pool_dialog_ok_keeps_invalid_input_open(root, monkeypatch):
     dialog._ok()
     assert dialog.result is not None
     assert dialog.result.name == "Dev"
+
+
+# -- editing: changes must not get lost ---------------------------------------------------------
+
+
+def two_span_spec():
+    return PoolSpec(
+        "Dev",
+        "#004494",
+        has_tasks=True,
+        spans=[PoolSpan(None, "2024-12-31", 1, 2, 1), PoolSpan("2025-01-01", None, 1, 4, 1)],
+    )
+
+
+def answers(monkeypatch, **replies):
+    """Replace message boxes of the GUI by canned answers, record the calls."""
+    calls = []
+    for name, reply in replies.items():
+
+        def fake(*args, _name=name, _reply=reply, **kwargs):
+            calls.append(_name)
+            return _reply
+
+        monkeypatch.setattr(f"projplan.gui.messagebox.{name}", fake)
+    return calls
+
+
+def click(window, text):
+    from tkinter import ttk
+
+    def buttons(widget):
+        for child in widget.winfo_children():
+            if isinstance(child, ttk.Button):
+                yield child
+            yield from buttons(child)
+
+    next(b for b in buttons(window) if b.cget("text") == text).invoke()
+
+
+def test_edit_pool_through_the_real_dialog(app):
+    prepare(app)
+    app._select(0)  # Admin
+
+    def user():
+        dialog = next(c for c in app.root.winfo_children() if isinstance(c, PoolDialog))
+        dialog.name.set("Office")
+        dialog.resources.set("2.5")
+        dialog.color.set("#123456")
+        click(dialog, "OK")
+
+    app.root.after(200, user)
+    app.edit_pool()
+    assert app.errors == []
+    assert (app.pools[0].name, app.pools[0].resources, app.pools[0].color) == (
+        "Office",
+        2.5,
+        "#123456",
+    )
+    assert table(app)[0][:3] == ("Office", "#123456", "2.5")
+    # ... and reopening shows the new values
+    dialog = PoolDialog(app.root, app.pools[0])
+    try:
+        assert (dialog.name.get(), dialog.resources.get()) == ("Office", "2.5")
+    finally:
+        dialog.destroy()
+
+
+def test_edit_existing_span(root, monkeypatch):
+    answers(monkeypatch, showerror=None)
+    dialog = PoolDialog(root, two_span_spec())
+    try:
+        dialog.span_tree.selection_set(dialog.span_tree.get_children()[1])
+        dialog.update()  # processes <<TreeviewSelect>>
+        assert [v.get() for v in dialog._span_vars] == ["2025-01-01", "", "1", "4", "1"]
+        assert not dialog.has_pending_span_input()
+        dialog._span_vars[3].set("6")
+        assert dialog.has_pending_span_input()
+        dialog._update_span()
+        assert [s.resources for s in dialog.read_spec().spans] == [2, 6]
+        assert not dialog.has_pending_span_input()  # the fields are cleared
+        assert dialog.span_tree.item(dialog.span_tree.get_children()[1], "values")[3] == "6"
+    finally:
+        dialog.destroy()
+
+
+def test_constants_are_disabled_while_spans_exist(root):
+    dialog = PoolDialog(root, two_span_spec())
+    try:
+        states = {str(entry.cget("state")) for entry in dialog._constant_entries}
+        assert states == {"disabled"}
+        assert "Not used" in dialog.constants_hint.get()
+        dialog.span_tree.selection_set(dialog.span_tree.get_children()[0])
+        dialog._remove_span()
+        dialog.span_tree.selection_set(dialog.span_tree.get_children()[0])
+        dialog._remove_span()
+        states = {str(entry.cget("state")) for entry in dialog._constant_entries}
+        assert states == {"normal"}
+    finally:
+        dialog.destroy()
+
+
+def test_update_needs_a_selection(root, monkeypatch):
+    calls = answers(monkeypatch, showinfo=None)
+    dialog = PoolDialog(root, two_span_spec())
+    try:
+        dialog._update_span()
+        assert calls == ["showinfo"]
+    finally:
+        dialog.destroy()
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_spans", "closes"),
+    [(None, 2, False), (False, 2, True), (True, 3, True)],
+    ids=["cancel", "ignore", "apply"],
+)
+def test_ok_does_not_drop_unapplied_span_input(root, monkeypatch, answer, expected_spans, closes):
+    answers(monkeypatch, askyesnocancel=answer)
+    dialog = PoolDialog(root, two_span_spec())
+    for variable, value in zip(dialog._span_vars, ["2026-01-01", "", "1", "9", "1"], strict=True):
+        variable.set(value)
+    dialog._ok()
+    try:
+        assert (dialog.result is not None) == closes
+        if dialog.result is not None:
+            assert len(dialog.result.spans) == expected_spans
+        else:
+            assert len(dialog.read_spec().spans) == 2  # still open and untouched
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
+def test_ok_applies_pending_input_to_the_selected_span(root, monkeypatch):
+    answers(monkeypatch, askyesnocancel=True)
+    dialog = PoolDialog(root, two_span_spec())
+    dialog.span_tree.selection_set(dialog.span_tree.get_children()[0])
+    dialog.update()
+    dialog._span_vars[3].set("3")
+    dialog._ok()
+    assert dialog.result is not None
+    assert [s.resources for s in dialog.result.spans] == [3, 4]
+
+
+def test_ok_with_invalid_pending_input_stays_open(root, monkeypatch):
+    calls = answers(monkeypatch, askyesnocancel=True, showerror=None)
+    dialog = PoolDialog(root, two_span_spec())
+    dialog._span_vars[3].set("lots")
+    dialog._ok()
+    try:
+        assert dialog.result is None
+        assert calls == ["askyesnocancel", "showerror"]
+    finally:
+        dialog.destroy()
+
+
+def test_cancel_asks_before_discarding_changes(root, monkeypatch):
+    calls = answers(monkeypatch, askyesno=False)
+    dialog = PoolDialog(root, two_span_spec())
+    try:
+        dialog._cancel()  # nothing changed: closes without asking
+        assert calls == []
+    finally:
+        pass
+    dialog = PoolDialog(root, two_span_spec())
+    dialog.name.set("Other")
+    assert dialog.is_dirty()
+    dialog._cancel()
+    assert calls == ["askyesno"]
+    assert dialog.winfo_exists()  # "No": stays open
+    answers(monkeypatch, askyesno=True)
+    dialog._cancel()
+    assert dialog.result is None
+    assert not dialog.winfo_exists()
+
+
+def test_pending_span_input_makes_the_dialog_dirty(root):
+    dialog = PoolDialog(root)
+    try:
+        assert not dialog.is_dirty()
+        dialog._span_vars[0].set("2024-01-01")
+        assert dialog.is_dirty()
+    finally:
+        dialog.destroy()
+
+
+def test_saved_pool_updates_a_shown_plot(app):
+    prepare(app)
+    app.generate()
+    first = app.scenario
+    app._store_pool(1, PoolSpec("Proj1", "#004494", resources=9, has_tasks=True))
+    assert app.scenario is not first
+    assert (app.scenario.roadmap["Proj1"] == 9).all()
+    assert app.status.get() == "Saved pool Proj1. Plot updated."
+    app.move_pool(1)
+    assert app.status.get().endswith("Plot updated.")
+    app._select(0)
+    app.remove_pool()
+    assert app.status.get() == "Removed pool Admin. Plot updated."
+    assert app.errors == []
+
+
+def test_pool_changes_without_plot_do_not_draw(app):
+    prepare(app)
+    app._store_pool(0, PoolSpec("Admin", resources=3))
+    assert app.scenario is None
+    assert app.status.get() == "Saved pool Admin."
+
+
+def test_failed_automatic_update_is_quiet(app):
+    prepare(app)
+    app.generate()
+    app._select(1)
+    app.remove_pool()
+    app._select(1)
+    app.remove_pool()  # no pool works on the tasks any more
+    assert app.errors == []  # no message box while editing
+    assert "The plot was not updated" in app.status.get()

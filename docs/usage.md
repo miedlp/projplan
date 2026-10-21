@@ -38,10 +38,23 @@ a dialog:
 |-------|---------|
 | Name  | Must match the pool name in the planning file (`Proj1` for the column `Proj1`/`Proj1-Effort`). Unique, ignoring case. |
 | Colour | Hex colour `#rrggbb`, **Pick...** opens a colour chooser. |
-| FTEs, Efficiency, Parallelizability | Constant values for every day. |
+| FTEs, Efficiency, Parallelizability | Constant values for every day. Greyed out (and not used) while the pool has time spans. |
 | Works on the tasks of the planning file | The pool is listed in `resource_pools_with_tasks` and gets a milestone row. At least one pool needs this. |
 | Takes over free FTEs | `allocate_free_resources`; needs *Max. FTEs*. |
 | Time spans | Optional. Each span has an (optional) start and end date, efficiency, FTEs and parallelizability. As soon as there is one span, the constant values are not used; days outside of all spans take the values of the closest span. |
+
+The five fields below the span list are an editor for one span:
+
+* To **add** a span, fill in the fields and press **Add as new**.
+* To **change** a span, select it in the list (its values appear in the fields), edit the fields and
+  press **Update selected**.
+* **Remove selected** deletes the selected span.
+
+Nothing is dropped silently: pressing **OK** while the fields contain input that was not applied
+asks whether to apply it, and closing the dialog (Cancel, Escape or the window's close button) with
+changes asks for confirmation. **OK** also saves the pool as a whole; a plot that is already shown is
+redrawn right away ("Plot updated." in the status line). Changes to the planning file, the
+timeline or *Max. FTEs* still need **Generate plot**.
 
 **Remove**, **Up** and **Down** manage the rows. The order is the stacking order in the plot.
 
