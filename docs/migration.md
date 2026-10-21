@@ -170,6 +170,10 @@ These fix defects; results of existing scenarios can change.
   Milestone names are matched completely (`v1.2.0`, not `v1.2.0-rc1`).
 * **Plot file names.** Names with path separators or other special characters are rejected
   (`ValueError`); default names derived from the scenario name are sanitised.
+* **Figures.** `RoadmapPlot.plot()` no longer creates the figure with `pyplot`. It is a plain
+  `matplotlib.figure.Figure`: it is not shown by `plt.show()` and not closed by `plt.close()`.
+  Show it with `figure.show()`/in a GUI canvas or save it with `plot.save()`. In notebooks use
+  `IPython.display.display(figure)`.
 * **Logging.** Scheduling progress is logged to `projplan.scenario` instead of printed.
 * **Dates.** `datetime.date` and `pd.Timestamp` are accepted wherever dates are; other types
   raise `TypeError` instead of being silently ignored.

@@ -31,3 +31,16 @@ Points to check after the cleanup on the branch `cleanup/modernize`.
   - [ ] `allocate_free_resources` only changes the roadmap and plot, not the capacity the
         scheduler uses.
   - [ ] `yield_unused_resources` has no effect.
+- [ ] **GUI** ([docs](docs/usage.md#graphical-user-interface)):
+  - [ ] Try `python -m projplan` on your platform (tested here: Linux/X11 under a virtual display;
+        not tried on Windows, macOS or Wayland).
+  - [ ] The pool table edits one pool at a time in a dialog (no inline cell editing); check that
+        this is acceptable.
+  - [ ] Plot export is always 25 x 6 inches, the window preview picks tick frequency and label
+        offsets automatically (`projplan.gui.make_plot`); there is no way to set these in the GUI.
+  - [ ] `projplan/gui.py` and `__main__.py` are excluded from the 80 % coverage threshold (GUI tests
+        run only where tkinter and a display exist, CI uses Xvfb). Their logic is in
+        `projplan/project.py`.
+  - [ ] JSON pool files are validated strictly (unknown keys are rejected) and have `"version": 1`;
+        decide whether you want them lenient or to keep the pool table in a bigger project file.
+  - [ ] The nix devshell gets tkinter via `PYTHONPATH`; on macOS the nix Tk was not tried.

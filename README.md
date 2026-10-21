@@ -13,6 +13,8 @@ milestone (for example a release) is reached.
   time; weekends are skipped.
 * Computes deadlines for every task and milestone, and compares scenarios in one plot.
 * Draws roadmaps with matplotlib, including follow-up labels for releases.
+* Comes with a small GUI (`python -m projplan`) with a pool table that can be exported to and
+  imported from JSON.
 
 ## Installation
 
@@ -59,6 +61,18 @@ RoadmapPlot(scenario, path="figures").plot(save=True)  # figures/release-plan.pn
 A complete example with two projects and a requirement list is in
 [`example/roadmap.py`](example/roadmap.py): `python example/roadmap.py`.
 
+## Graphical interface
+
+```console
+python -m projplan
+```
+
+Choose the planning file, edit the resource pools in the table, press **Generate plot** and export
+the plot (PNG, SVG, PDF) or the schedule (CSV). The pool table can be saved to and loaded from a
+JSON file, try [`example/pools.json`](example/pools.json) with [`example/mrd.csv`](example/mrd.csv)
+(format *Requirement list (MRD)*). Needs `tkinter` (Debian/Ubuntu: `sudo apt install python3-tk`).
+See [Usage](docs/usage.md#graphical-user-interface).
+
 ## Documentation
 
 * [Usage](docs/usage.md): file formats, resource pools, scenarios and plots.
@@ -87,8 +101,8 @@ Without Nix, install [uv](https://docs.astral.sh/uv/getting-started/installation
 | Audit dependencies    | `pip-audit --skip-editable` |
 | Build                 | `uv build` |
 
-GitHub Actions run all of these on every push and pull request, the tests on Python 3.10 to
-3.13, and check the Nix dev shell ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+GitHub Actions run all of these on every push and pull request, the tests (the GUI tests under a
+virtual display) on Python 3.10 to 3.13, and check the Nix dev shell ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 When running without a display, for example in scripts or CI, set `MPLBACKEND=Agg`.
 

@@ -10,6 +10,81 @@ pip install .            # from a checkout; pulls in pandas, numpy and matplotli
 
 For development see the [README](../README.md#development).
 
+## Graphical user interface
+
+```console
+python -m projplan        # or, if installed by pip: projplan
+```
+
+opens a window to choose a planning file, define the resource pools, draw the roadmap and export
+the results. It needs `tkinter`, which is part of Python on Windows and macOS; on Debian and
+Ubuntu install `python3-tk`.
+
+| Area                | Purpose |
+|---------------------|---------|
+| **Planning file**   | Browse for the file and choose its format (see [Planning files](#planning-files)). |
+| **Scenario**        | Name, start and end of the timeline (`YYYY-MM-DD`), and optionally the total number of FTEs (`max_resources`). |
+| **Resource pools**  | The pool table, see below. |
+| **Generate plot**   | Schedules the tasks and shows the roadmap in the window (with zoom and pan). Problems are shown in a message box. Tasks that do not fit into the timeline are counted in the status line. |
+| **Export plot...**  | Saves the roadmap as PNG, SVG or PDF, chosen by the file extension. Exports are always 25 x 6 inches, independent of the window size. |
+| **Tasks CSV... / Milestones CSV...** | Saves the scheduled task list or the milestone deadlines. |
+
+### The pool table
+
+One row per [resource pool](#resource-pools). **Add...** and **Edit...** (or a double click) open
+a dialog:
+
+| Field | Meaning |
+|-------|---------|
+| Name  | Must match the pool name in the planning file (`Proj1` for the column `Proj1`/`Proj1-Effort`). Unique, ignoring case. |
+| Colour | Hex colour `#rrggbb`, **Pick...** opens a colour chooser. |
+| FTEs, Efficiency, Parallelizability | Constant values for every day. |
+| Works on the tasks of the planning file | The pool is listed in `resource_pools_with_tasks` and gets a milestone row. At least one pool needs this. |
+| Takes over free FTEs | `allocate_free_resources`; needs *Max. FTEs*. |
+| Time spans | Optional. Each span has an (optional) start and end date, efficiency, FTEs and parallelizability. As soon as there is one span, the constant values are not used; days outside of all spans take the values of the closest span. |
+
+**Remove**, **Up** and **Down** manage the rows. The order is the stacking order in the plot.
+
+#### Exporting and importing the pool table
+
+**Export JSON...** writes the table to a file, **Import JSON...** replaces the table by the
+contents of a file (after asking if the table is not empty). An invalid file is rejected with a
+message and leaves the table untouched. Example, see also [`example/pools.json`](../example/pools.json):
+
+```json
+{
+  "version": 1,
+  "pools": [
+    {
+      "name": "Proj2",
+      "color": "#6ab023",
+      "resources": 0.0,
+      "efficiency": 1.0,
+      "parallelizability": 1.0,
+      "has_tasks": true,
+      "allocate_free_resources": false,
+      "spans": [
+        {"start": null, "end": "2024-12-31", "efficiency": 1.0, "resources": 2.0, "parallelizability": 1.0},
+        {"start": "2025-01-01", "end": null, "efficiency": 1.0, "resources": 4.0, "parallelizability": 1.0}
+      ]
+    }
+  ]
+}
+```
+
+| Entry | Type | Rules |
+|-------|------|-------|
+| `version` | number | Must be `1`. |
+| `name` | string | Required, not empty, unique ignoring case. |
+| `color` | string | `#rrggbb`. |
+| `resources`, `efficiency` | number | At least 0. |
+| `parallelizability` | number | Larger than 0. |
+| `has_tasks`, `allocate_free_resources` | boolean | |
+| `spans` | list | Optional. `start`/`end` are `YYYY-MM-DD` or `null` (open), `start` must not be after `end`; the other entries follow the rules above. |
+
+Unknown entries are rejected, which catches typos. The same files can be handled in code with
+`projplan.project.load_pools`, `save_pools` and `build_scenario`.
+
 ## Concepts
 
 * A **planning file** lists work packages (tasks), optionally grouped into milestones (task

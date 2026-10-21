@@ -31,6 +31,8 @@ to use them and [migration.md](migration.md) for changes compared to the previou
 | `projplan.filehandlers`        | `FileHandler` interface and the backends `CsvRaw`, `GitlabCsv`, `MrdCsv`. |
 | `projplan.scenario`            | `Roadmap` (named milestone list) and `Scenario` (resource pools + planning file + scheduler). |
 | `projplan.plotting`            | `RoadmapPlot`, `ReleasingStep`. |
+| `projplan.project`             | GUI-free description of the pool table: `PoolSpec`, `PoolSpan`, JSON import/export, `build_scenario`. |
+| `projplan.gui`                 | The tkinter window (`App`, `PoolDialog`). Optional, imported only by `python -m projplan`. |
 
 ## Data model
 
@@ -115,6 +117,27 @@ dates. The undetermined milestone (the backlog) is not drawn.
 Files are only written by `RoadmapPlot.save()` into the directory `path` under the name
 `name`. The name may only consist of letters, digits, `_`, `-` and `.`, so a plot can not be
 written outside of `path`.
+
+## Graphical user interface
+
+The GUI is a thin layer: everything it does is also possible in code.
+
+* `projplan.project` holds the data of the pool table as plain dataclasses (`PoolSpec` for a row,
+  `PoolSpan` for a time span). Their constructors validate, so an object is always valid. They
+  convert to `ResourcePool` (`PoolSpec.to_pool`), and the JSON import/export
+  (`pools_from_json`, `pools_to_json`) is strict: unknown keys, wrong types, duplicate names and
+  files over 1 MB are rejected with a `ValueError`. `build_scenario` turns the form values into a
+  `Scenario`.
+* `projplan.gui.App` keeps the pool table as a list of `PoolSpec`, the Treeview only displays it.
+  Every button calls a method that takes plain values (`import_pools(path)`,
+  `export_plot(path)`, ...); the file dialogs are separate methods that only ask for the path.
+  That keeps the logic testable without a display and is why the tests do not click.
+* The roadmap is drawn onto a `matplotlib.figure.Figure` that is *not* registered with `pyplot`.
+  The window embeds it (`FigureCanvasTkAgg`); exports draw a fresh, larger figure and save it.
+  `projplan.gui.make_plot` derives the tick interval and the label offsets from the figure width
+  and the length of the timeline, because the library defaults assume a wide figure.
+* Errors during scheduling or drawing are caught at the GUI boundary, logged, and shown in a
+  message box.
 
 ## Extending
 
