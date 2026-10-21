@@ -27,6 +27,9 @@ dependencies = [
     "pandas>=2.2",
 ]
 
+[project.gui-scripts]
+projplan = "projplan.__main__:run"
+
 [dependency-groups]
 dev = [
     "bandit>=1.7",
@@ -73,3 +76,6 @@ filterwarnings = ["error"]
 
 [tool.coverage.report]
 fail_under = 80
+# The GUI is only tested where tkinter and a display exist, so it does not count
+# towards the threshold (its logic lives in projplan.project, which does).
+omit = ["projplan/gui.py", "projplan/__main__.py"]
