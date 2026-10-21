@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import pathlib as pl
 import tkinter as tk
+import types
 from tkinter import colorchooser, filedialog, messagebox, ttk
 
 import pandas as pd
@@ -184,7 +185,24 @@ class PoolDialog(tk.Toplevel):
         self.bind("<Return>", lambda _event: self._ok())
         self.protocol("WM_DELETE_WINDOW", self._cancel)
         self._initial_state = self._form_state()
-        self.grab_set()
+        self._grab_when_viewable()
+
+    def _grab_when_viewable(self, attempts: int = 40) -> None:
+        """Make the dialog modal as soon as the window manager has mapped it.
+
+        ``grab_set`` fails with a ``TclError`` while the window is not viewable yet, which is
+        the case right after creating it under most window managers. It must not abort the
+        construction: the half-built dialog would stay on screen, disconnected from the table.
+        """
+        if not self.winfo_exists():
+            return
+        try:
+            self.grab_set()
+        except tk.TclError:
+            if attempts > 0:
+                self.after(25, self._grab_when_viewable, attempts - 1)
+            return
+        self.focus_set()
 
     # -- appearance ------------------------------------------------------------------------
 
@@ -378,6 +396,14 @@ class App:
         self.max_resources = tk.StringVar(root)
         self.status = tk.StringVar(root, "Choose a planning file and define the resource pools.")
         self._build_widgets()
+        root.report_callback_exception = self._report_callback_exception
+
+    def _report_callback_exception(
+        self, exc_type: type[BaseException], exc: BaseException, tb: types.TracebackType | None
+    ) -> None:
+        """Show errors of button callbacks to the user, tkinter would only print them."""
+        logger.error("Unexpected error in the GUI", exc_info=(exc_type, exc, tb))
+        self.show_error(f"Unexpected error: {exc_type.__name__}: {exc}")
 
     # -- widgets ---------------------------------------------------------------------------
 

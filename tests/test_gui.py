@@ -4,6 +4,7 @@
 
 import json
 import pathlib as pl
+import time
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -455,3 +456,63 @@ def test_failed_automatic_update_is_quiet(app):
     app.remove_pool()  # no pool works on the tasks any more
     assert app.errors == []  # no message box while editing
     assert "The plot was not updated" in app.status.get()
+
+
+# -- regression: "grab failed: window not viewable" under a real window manager ---------------
+
+
+def test_dialog_survives_a_window_that_is_not_viewable_yet(root, monkeypatch):
+    """The window manager maps the dialog asynchronously, so the first grabs fail."""
+    attempts = []
+    original = tk.Toplevel.grab_set
+
+    def flaky_grab(self):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise tk.TclError("grab failed: window not viewable")
+        original(self)
+
+    monkeypatch.setattr(tk.Toplevel, "grab_set", flaky_grab)
+    dialog = PoolDialog(root, two_span_spec())  # must not raise
+    try:
+        deadline = time.monotonic() + 3
+        while len(attempts) < 3 and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        assert len(attempts) >= 3  # it kept trying
+        assert dialog.read_spec().name == "Dev"  # and is fully built
+    finally:
+        dialog.destroy()
+
+
+def test_edit_pool_works_although_the_first_grab_fails(app, monkeypatch):
+    prepare(app)
+    app._select(0)
+    calls = []
+    original = tk.Toplevel.grab_set
+
+    def flaky_grab(self):
+        calls.append(1)
+        if len(calls) == 1:
+            raise tk.TclError("grab failed: window not viewable")
+        original(self)
+
+    monkeypatch.setattr(tk.Toplevel, "grab_set", flaky_grab)
+
+    def user():
+        dialog = next(c for c in app.root.winfo_children() if isinstance(c, PoolDialog))
+        dialog.name.set("Office")
+        click(dialog, "OK")
+
+    app.root.after(300, user)
+    app.edit_pool()
+    assert app.pools[0].name == "Office"
+    assert app.errors == []
+
+
+def test_unexpected_callback_errors_are_shown(app):
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError as error:
+        app.root.report_callback_exception(type(error), error, error.__traceback__)
+    assert app.errors == ["Unexpected error: RuntimeError: boom"]

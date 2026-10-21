@@ -32,6 +32,10 @@ Points to check after the cleanup on the branch `cleanup/modernize`.
         scheduler uses.
   - [ ] `yield_unused_resources` has no effect.
 - [ ] **GUI** ([docs](docs/usage.md#graphical-user-interface)):
+  - [ ] The "changes are not saved" bug was `grab_set()` raising `TclError: grab failed: window not
+        viewable` on a real window manager. It is fixed (and has regression tests that simulate the
+        failure), but could not be reproduced with Xvfb/openbox, which map windows too fast: please
+        confirm on your desktop that editing a pool now sticks.
   - [ ] Try `python -m projplan` on your platform (tested here: Linux/X11 under a virtual display;
         not tried on Windows, macOS or Wayland).
   - [ ] The pool table edits one pool at a time in a dialog (no inline cell editing); check that
